@@ -8,6 +8,9 @@ from typing import Any, Dict, List, Optional
 from core.events import Events
 from core.services import services, use
 from services.unity_timeline import UnityTimelineIngress, unity_event_visible_to
+from services.unity_sessions import HardcoreActorMemory, UnitySessions
+from domain.timeline import InvalidTimelineOperation, TimelineConflict
+from core.state_barrier import StateUnavailable
 from services.contracts import CharacterRegistry, GameLinkService, PlayerMessageSource, SettingsService, TaskService
 from domain.dialogue_identity import DialogueActorKind
 from domain.conversation_message_ids import ConversationMessageIds
@@ -268,6 +271,8 @@ async def _dispatch_task(
     extra_task_data: Optional[dict] = None,
     abort_reason: str = "Failed to create task",
     interim_tool_speech: bool = False,
+    hardcore_scope: HardcoreActorMemory | None = None,
+    hardcore: UnitySessions | None = None,
 ) -> Any:
     """
     Emit CREATE_TASK then SEND_MESSAGE — the shared boilerplate for most event types.
@@ -303,9 +308,13 @@ async def _dispatch_task(
     if gm_instruction_override is not None:
         task_data["gm_instruction_override"] = gm_instruction_override
 
+    if hardcore_scope is not None:
+        task_data["hardcore_actor_memory"] = hardcore_scope.to_wire()
+
     unity_retry_message_id = ""
     if (
-        str(model_event_type or "").strip().lower() == "chat"
+        hardcore_scope is None
+        and str(model_event_type or "").strip().lower() == "chat"
         and str(player_message_source or "").strip().lower() == PlayerMessageSource.GAME.value
         and str(user_input or "").strip()
         and req_id
@@ -313,7 +322,15 @@ async def _dispatch_task(
         unity_retry_message_id = ConversationMessageIds.incoming(req_id)
         task_data["unity_retry_message_id"] = unity_retry_message_id
 
-    task = use(TaskService).create_task(task_type, task_data)
+    if hardcore_scope is None:
+        task = use(TaskService).create_task(task_type, task_data)
+    else:
+        # Keep a scope pin only for task admission, never across I/O or generation.
+        def admit():
+            with hardcore.actor_memory_access(hardcore_scope):
+                return use(TaskService).create_task(task_type, task_data)
+
+        task = await asyncio.to_thread(admit)
 
     if task:
         server.client_tasks[ctx.client_id].add(task.uid)
@@ -333,6 +350,8 @@ async def _dispatch_task(
             "game_state": dict(game_state or {}),
             "dialogue": dict(dialogue or {}),
         }
+        if hardcore_scope is not None:
+            chat_event["hardcore_actor_memory"] = hardcore_scope.to_wire()
         if player_message_source:
             chat_event["player_message_source"] = str(player_message_source)
         if gm_instruction_override is not None:
@@ -379,8 +398,9 @@ async def _dispatch_task(
                     "Unity request %s will run without a persistent retry record",
                     unity_retry_message_id,
                 )
-        await server.send_task_update(ctx.client_id, task)
-        event_bus.emit(Events.Chat.SEND_MESSAGE, chat_event)
+        sent = await server.send_task_update(ctx.client_id, task)
+        if hardcore_scope is None or sent:
+            event_bus.emit(Events.Chat.SEND_MESSAGE, chat_event)
     else:
         await server._send_aborted_update(
             ctx.client_id, event_type, character_id,
@@ -390,6 +410,74 @@ async def _dispatch_task(
 
 
 class CreateTaskAction:
+    async def _handle_exact(self, request, ctx, hardcore, data, context):
+        event_type = request.get("type")
+        template_id = request.get("character")
+        req_id = request.get("req_id")
+
+        try:
+            if (ctx.client_role != "game" or not ctx.server.owns_player_input(ctx.client_id)
+                    or event_type not in {"answer", "react"} or request.get("sender") != "Player"
+                    or request.get("participants") not in (None, [])
+                    or type(data) is not dict or type(context) is not dict
+                    or type(req_id) is not str or not req_id or len(req_id) > 128
+                    or request.get("origin_message_id") or request.get("interim_tool_speech")):
+                raise InvalidTimelineOperation("Hardcore requires an exact game-owned turn")
+            scope = HardcoreActorMemory.from_wire(context.get("hardcore_actor_memory"))
+            dialogue = context.get("dialogue")
+            participants = dialogue.get("participants") if isinstance(dialogue, dict) else None
+            if (not isinstance(dialogue, dict) or dialogue.get("speaker_actor_id") != "Player"
+                    or dialogue.get("responder_actor_id") != scope.actor_id or template_id != scope.template_id
+                    or scope.actor_id == "Player" or type(participants) is not list or len(participants) != 1
+                    or not isinstance(participants[0], dict) or participants[0].get("actor_id") != scope.actor_id
+                    or participants[0].get("character_id") != scope.template_id
+                    or _has_context_images(context)):
+                raise InvalidTimelineOperation("Hardcore dialogue does not match the exact recipient")
+            message = data.get("message", "") if event_type == "answer" else ""
+            if event_type == "answer" and (type(message) is not str or not message.strip()):
+                raise InvalidTimelineOperation("Hardcore player message is empty")
+            if ctx.server._should_block_event(event_type):
+                await ctx.server._send_aborted_update(ctx.client_id, event_type, template_id, req_id=req_id)
+                return
+            gameplay_context = context.get("exact_gameplay_context")
+            gameplay = (isinstance(gameplay_context, str) and
+                        0 < len(gameplay_context.strip()) <= 131_072)
+            model_event_type = "react" if event_type == "react" else "chat"
+            policy = resolve_policy(model_event_type=model_event_type, react_level=data.get("react_level"))
+            reaction_context = ""
+            if event_type == "react":
+                if not gameplay:
+                    raise InvalidTimelineOperation("Hardcore reaction requires exact gameplay context")
+                settings = use(SettingsService)
+                level_key = "REACT_L2_ENABLED" if policy.react_level == 2 else "REACT_L1_ENABLED"
+                if not bool(settings.get("REACT_ENABLED", True)) or not bool(settings.get(level_key, policy.react_level == 2)):
+                    await ctx.server._send_aborted_update(ctx.client_id, event_type, template_id,
+                        reason="React disabled by settings", req_id=req_id)
+                    return
+                lines, _, _, _ = _build_react_prompt(data, character_id=scope.template_id)
+                if not lines:
+                    raise InvalidTimelineOperation("No visible reaction events")
+                reaction_context = "\n".join(lines)
+            policy = policy.to_dict()
+            policy.update(allow_streaming=False, echo_to_ui=False)
+            if hardcore.direct_text_preview and not gameplay:
+                policy["allow_voiceover"] = False
+            await _dispatch_task(
+                server=ctx.server, event_bus=ctx.event_bus, ctx=ctx, task_type=model_event_type,
+                model_event_type=model_event_type, policy_dict=policy, user_input=message,
+                system_input="\n".join(part for part in (gameplay_context if gameplay else "", reaction_context) if part),
+                images=[], character_id=scope.owner_id,
+                character_stats={}, sender="Player", participants=[], req_id=req_id,
+                origin_message_id=None, event_type=event_type,
+                player_message_source=PlayerMessageSource.GAME.value if event_type == "answer" else "",
+                game_state={"hardcore_gameplay": True} if gameplay else None,
+                extra_task_data={"hardcore_gameplay": True} if gameplay else None,
+                hardcore_scope=scope, hardcore=hardcore, abort_reason="Could not start exact Hardcore dialogue",
+            )
+        except (InvalidTimelineOperation, TimelineConflict, StateUnavailable) as error:
+            await ctx.server._send_aborted_update(ctx.client_id, str(event_type or "answer"),
+                str(template_id or ""), reason=str(error), req_id=req_id if isinstance(req_id, str) else None)
+
     async def handle(self, request: Dict[str, Any], ctx: RequestContext) -> None:
         server = ctx.server
         event_bus = ctx.event_bus
@@ -399,6 +487,18 @@ class CreateTaskAction:
         data = request.get("data", {}) or {}
         context = request.get("context", {}) or {}
         req_id = request.get("req_id", None)
+        hardcore = services().get_optional(UnitySessions)
+        has_exact_stamp = isinstance(context, dict) and "hardcore_actor_memory" in context
+        if has_exact_stamp or (hardcore is not None and hardcore.active_requires_exact_actor_memory()):
+            if not has_exact_stamp:
+                await server._send_aborted_update(ctx.client_id, event_type, character_id,
+                    reason="Missing exact Hardcore actor identity", req_id=req_id)
+            elif hardcore is None:
+                await server._send_aborted_update(ctx.client_id, event_type, character_id,
+                    reason="Exact Hardcore dialogue requires the timeline service", req_id=req_id)
+            else:
+                await self._handle_exact(request, ctx, hardcore, data, context)
+            return
         desktop_turn = ctx.client_role == "desktop"
         if desktop_turn and (event_type != "answer" or character_id != "Kind"):
             await server._send_aborted_update(ctx.client_id, event_type, character_id,
