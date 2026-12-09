@@ -76,6 +76,30 @@ class HistoryQueryTests(unittest.TestCase):
         self.assertTrue(all(result[0]["content"] == [{"type": "text", "text": "1"}] for result in results))
         self.assertEqual(self.queries.messages(timeline.branch_id, "A")[0]["content"], "new")
 
+    def test_exact_event_lookup_shares_cache_and_respects_visibility(self):
+        first = self.add(1, ("A", "B"))
+        second = self.add(2)
+        timeline = self.runtime.timeline
+        branch = timeline.branch_id
+        head = timeline.branch.head_sequence
+        self.assertIs(self.queries, self.runtime.history_queries)
+        self.queries.page(branch, "A", limit=10)
+        with patch.object(self.repository, "read", wraps=self.repository.read) as read:
+            found = self.queries.message_by_event(branch, "A", first.event_id)
+            self.assertEqual(found["message_id"], "1")
+            self.assertIsNone(self.queries.message_by_event(branch, "A", "1"))
+            read.assert_not_called()
+        found["content"][0]["text"] = "modified by caller"
+        self.assertEqual(self.queries.message_by_event(branch, "A", first.event_id)["content"][0]["text"], "1")
+        self.assertIsNone(self.queries.message_by_event(branch, "B", second.event_id))
+        timeline.publish(EventKind.MESSAGE_HIDDEN, {"event_ids": [first.event_id]},
+                         observers=("A",), key="hide-exact")
+        self.assertIsNone(self.queries.message_by_event(branch, "A", first.event_id))
+        self.assertIsNotNone(self.queries.message_by_event(branch, "A", first.event_id, through=head))
+        self.assertIsNotNone(self.queries.message_by_event(branch, "B", first.event_id))
+        timeline.publish(EventKind.CONTEXT_RESET, observers=("A",), key="reset-exact")
+        self.assertIsNone(self.queries.message_by_event(branch, "A", second.event_id))
+
     def test_projection_eviction_is_semantically_invisible(self):
         self.add(1, ("A", "B"))
         queries = TimelineHistoryQueries(self.repository, max_views=1)
