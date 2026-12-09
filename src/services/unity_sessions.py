@@ -10,8 +10,7 @@ from threading import RLock, get_ident
 from uuid import NAMESPACE_URL, uuid5
 
 from domain.hardcore_chat import HardcoreReplyRef, HardcoreTranscriptRow
-from domain.timeline import CausalRelation, EventKind, InvalidTimelineOperation, JsonDocument, TimelineConflict, TimelineNotFound
-from domain.timeline.time import display_timestamp
+from domain.timeline import EventKind, InvalidTimelineOperation, JsonDocument, TimelineConflict, TimelineNotFound
 from .session_timeline import SessionTimeline
 from .unity_timeline import UnityTimelineIngress
 from core.state_barrier import StateUnavailable
@@ -432,11 +431,12 @@ class UnitySessions:
             if actor_owner and actor_owner not in actors:
                 return active_hardcore, revision, (), roster
 
-            timeline = SessionTimeline(self.runtime.repository, branch.branch_id)
             rows = {}
             owners = (actor_owner,) if actor_owner else tuple(actors)
             for owner in owners:
-                for item in timeline.messages(owner, through=branch.head_sequence):
+                for item in self.runtime.history_queries.messages(
+                    branch.branch_id, owner, through=branch.head_sequence,
+                ):
                     speaker = item.get("speaker")
                     if speaker not in ("Player", owner) or not item.get("content"):
                         continue
@@ -462,81 +462,10 @@ class UnitySessions:
             template = actors.get(ref.owner_id)
             if not template:
                 return None  # The exact epoch was replaced, never fall back to another one.
-            timeline = SessionTimeline(self.runtime.repository, branch.branch_id)
-            try:
-                reply = timeline.event(ref.event_id)
-            except TimelineNotFound:
-                return None
-            if (reply.kind is not EventKind.CHARACTER_MESSAGE or reply.actor_id != ref.owner_id
-                    or (reply.session_id, reply.branch_id) != (ref.session_id, ref.branch_id)
-                    or ref.owner_id not in reply.observers):
-                return None
-
-            # Confirm this reply is still visible and has not been replaced by
-            # a revised body before opening the dialog.
-            messages = {item["timeline_event_id"]: item
-                        for item in timeline.messages(ref.owner_id, through=branch.head_sequence)}
-            visible = messages.get(ref.event_id)
-            payload = reply.payload.to_dict()
-            original = payload.get("message")
-            if not isinstance(original, dict):
-                return None
-            content = payload.get("content")
-            if (not visible or not isinstance(content, str) or not content.strip()
-                    or visible.get("content") != content
-                    or visible.get("structured_data") != original.get("structured_data")):
-                return None
-
-            # The direct reply relation identifies the actual player utterance.
-            # Do not expose a UnityEvent's description: it may be a concatenated
-            # internal prompt preview, not structured user-facing game data.
-            player_message = ""
-            world = original.get("context_world")
-            through = world.get("through") if isinstance(world, dict) else None
-            from_branch = world.get("branch_id") if isinstance(world, dict) else None
-            if from_branch == branch.branch_id and type(through) is int and 0 <= through < reply.sequence:
-                link = next((link for link in reply.links if link.relation is CausalRelation.REPLY_TO), None)
-                if link is not None:
-                    try:
-                        trigger = timeline.event(link.event_id)
-                    except TimelineNotFound:
-                        trigger = None
-                    if (trigger is not None and trigger.kind is EventKind.PLAYER_MESSAGE
-                            and (trigger.session_id, trigger.branch_id) == (ref.session_id, ref.branch_id)
-                            and trigger.actor_id == "Player" and trigger.sequence <= through
-                            and ref.owner_id in trigger.observers):
-                        value = trigger.payload.to_dict().get("content")
-                        visible_trigger = messages.get(trigger.event_id)
-                        if visible_trigger and visible_trigger.get("content") == value:
-                            if isinstance(value, str):
-                                player_message = value
-                            elif isinstance(value, list):
-                                player_message = "\n".join(
-                                    item.get("text", "") for item in value
-                                    if isinstance(item, dict) and item.get("type") == "text"
-                                    and isinstance(item.get("text"), str)
-                                )
-
-            # The timeline deliberately excludes raw response / reasoning and
-            # provider dumps. Only names of recorded game intent types are
-            # useful here; their arguments and arbitrary nested data stay out.
-            structured = original.get("structured_data")
-            segments = structured.get("segments") if isinstance(structured, dict) else None
-            game_intents = tuple(dict.fromkeys(
-                intent["type"] for segment in segments if isinstance(segment, dict)
-                for intent in (segment.get("intents") if isinstance(segment.get("intents"), list) else ())
-                if isinstance(intent, dict) and isinstance(intent.get("type"), str)
-                and re.fullmatch(r"[a-z][a-z0-9_.-]{0,80}", intent["type"])
-            )) if isinstance(segments, list) else ()
-            if not player_message and not game_intents:
-                return None
-            return {
-                "character_name": template,
-                "response": content,
-                "response_timestamp": display_timestamp(reply.occurred_at),
-                "player_message": player_message,
-                "game_intents": game_intents,
-            }
+            details = self.runtime.history_queries.reply_details(
+                branch.branch_id, ref.owner_id, ref.event_id, through=branch.head_sequence,
+            )
+            return dict(details, character_name=template) if details is not None else None
 
     def hardcore_readiness(self):
         branch = self.runtime.repository.get_branch(self.runtime.selection.branch_id)
