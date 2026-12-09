@@ -2,13 +2,15 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
+import re
 from threading import RLock
 from typing import Callable, TypeVar
 
-from domain.timeline import CausalRelation, EventKind
+from domain.timeline import CausalRelation, EventKind, TimelineNotFound
 from domain.timeline.models import require_id
 from domain.timeline.ports import TimelineRepository
 from domain.timeline.projections import CharacterMessageProjection, KnownEvent
+from domain.timeline.time import display_timestamp
 
 T = TypeVar("T")
 
@@ -94,6 +96,92 @@ class TimelineHistoryQueries:
     ) -> tuple[dict, ...]:
         return self._query(branch_id, character_id, through,
                            lambda projection: projection.messages(message_ids=message_ids))
+
+    def message_by_event(self, branch_id: str, character_id: str, event_id: str, *,
+                         through: int | None = None) -> dict | None:
+        return self._query(branch_id, character_id, through,
+                           lambda projection: projection.message_by_event(event_id))
+
+    def reply_details(self, branch_id: str, owner_id: str, event_id: str, *,
+                      through: int | None = None) -> dict | None:
+        """Recorded response facts for an exact visible reply, not the original LLM prompt.
+
+        The caller authorizes the branch and memory owner. Never falls back to
+        a different message, owner or branch.
+        """
+        branch = self.repository.get_branch(branch_id)
+        head = branch.head_sequence if through is None else min(through, branch.head_sequence)
+        try:
+            reply = self.repository.get_event(branch_id, event_id)
+        except TimelineNotFound:
+            return None
+        if (reply.kind is not EventKind.CHARACTER_MESSAGE or reply.actor_id != owner_id
+                or (reply.session_id, reply.branch_id) != (branch.session_id, branch_id)
+                or owner_id not in reply.observers):
+            return None
+
+        # Confirm this reply is still visible and has not been replaced by
+        # a revised body before opening the dialog.
+        visible = self.message_by_event(branch_id, owner_id, event_id, through=head)
+        payload = reply.payload.to_dict()
+        original = payload.get("message")
+        if not isinstance(original, dict):
+            return None
+        content = payload.get("content")
+        if (not visible or not isinstance(content, str) or not content.strip()
+                or visible.get("content") != content
+                or visible.get("structured_data") != original.get("structured_data")):
+            return None
+
+        # The direct reply relation identifies the actual player utterance.
+        # Do not expose a UnityEvent's description: it may be a concatenated
+        # internal prompt preview, not structured user-facing game data.
+        player_message = ""
+        world = original.get("context_world")
+        through = world.get("through") if isinstance(world, dict) else None
+        from_branch = world.get("branch_id") if isinstance(world, dict) else None
+        if from_branch == branch_id and type(through) is int and 0 <= through < reply.sequence:
+            link = next((link for link in reply.links if link.relation is CausalRelation.REPLY_TO), None)
+            if link is not None:
+                try:
+                    trigger = self.repository.get_event(branch_id, link.event_id)
+                except TimelineNotFound:
+                    trigger = None
+                if (trigger is not None and trigger.kind is EventKind.PLAYER_MESSAGE
+                        and (trigger.session_id, trigger.branch_id) == (branch.session_id, branch_id)
+                        and trigger.actor_id == "Player" and trigger.sequence <= through
+                        and owner_id in trigger.observers):
+                    value = trigger.payload.to_dict().get("content")
+                    visible_trigger = self.message_by_event(branch_id, owner_id, trigger.event_id, through=head)
+                    if visible_trigger and visible_trigger.get("content") == value:
+                        if isinstance(value, str):
+                            player_message = value
+                        elif isinstance(value, list):
+                            player_message = "\n".join(
+                                item.get("text", "") for item in value
+                                if isinstance(item, dict) and item.get("type") == "text"
+                                and isinstance(item.get("text"), str)
+                            )
+
+        # The timeline deliberately excludes raw response / reasoning and
+        # provider dumps. Only names of recorded game intent types are
+        # useful here; their arguments and arbitrary nested data stay out.
+        structured = original.get("structured_data")
+        segments = structured.get("segments") if isinstance(structured, dict) else None
+        game_intents = tuple(dict.fromkeys(
+            intent["type"] for segment in segments if isinstance(segment, dict)
+            for intent in (segment.get("intents") if isinstance(segment.get("intents"), list) else ())
+            if isinstance(intent, dict) and isinstance(intent.get("type"), str)
+            and re.fullmatch(r"[a-z][a-z0-9_.-]{0,80}", intent["type"])
+        )) if isinstance(segments, list) else ()
+        if not player_message and not game_intents:
+            return None
+        return {
+            "response": content,
+            "response_timestamp": display_timestamp(reply.occurred_at),
+            "player_message": player_message,
+            "game_intents": game_intents,
+        }
 
     def page(self, branch_id: str, character_id: str, *, limit: int, offset: int = 0) -> tuple[dict, ...]:
         if type(limit) is not int or type(offset) is not int or limit <= 0 or offset < 0:
