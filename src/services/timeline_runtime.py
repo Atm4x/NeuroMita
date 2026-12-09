@@ -11,6 +11,7 @@ from domain.timeline.ports import TimelineRepository, TimelineWorkspace
 from core.cancellation import CancellationToken
 from core.state_barrier import StateBarrier
 from .session_timeline import SessionTimeline
+from .timeline_history_queries import TimelineHistoryQueries
 
 
 class SessionTimelineRuntime:
@@ -21,6 +22,7 @@ class SessionTimelineRuntime:
         workspace_name: str = "desktop", state: StateBarrier | None = None,
     ):
         self.repository = repository
+        self.history_queries = TimelineHistoryQueries(repository)
         self.workspace = workspace
         self.workspace_name = workspace_name
         self._lock = RLock()
