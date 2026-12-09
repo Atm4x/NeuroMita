@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from domain.timeline import EventKind
+from domain.timeline import EventKind, JsonDocument
 from infrastructure.timeline.sqlite import SQLiteTimelineRepository
 from services.conversation_timeline import ConversationTimeline
 from services.timeline_history_queries import TimelineHistoryQueries
@@ -44,6 +44,26 @@ class HistoryQueryTests(unittest.TestCase):
             self.assertEqual(self.queries.count(branch, "A"), 2)
             self.assertTrue(self.queries.contains(branch, "A", "1"))
             read.assert_not_called()
+
+    def test_cursor_page_reads_only_selected_message_bodies_and_uses_event_order(self):
+        timeline = self.runtime.timeline
+        early = self.add(0, ("B",))
+        for index in range(1, 13):
+            self.add(index)
+        timeline.disclose(early.event_id, ("A",), key="late-visibility")
+        timeline.publish(EventKind.SESSION_NOTE, {"content": "Internal note"}, observers=("A",), key="note")
+        timeline.publish(EventKind.PLAYER_MESSAGE, {"content": ""}, actor_id="Player", observers=("A",), key="empty")
+        branch = timeline.branch_id
+        self.queries.page(branch, "A", limit=1)  # Warm the shared projection.
+        with patch.object(self.repository, "read", wraps=self.repository.read) as read:
+            with patch.object(JsonDocument, "to_dict", autospec=True, side_effect=JsonDocument.to_dict) as decode:
+                recent = self.queries.page_before(branch, "A", limit=3, speakers=frozenset(("Player",)))
+                self.assertEqual(decode.call_count, 3)
+            read.assert_not_called()
+        self.assertEqual([row["message_id"] for row in recent], ["10", "11", "12"])
+        older = self.queries.page_before(branch, "A", limit=20, speakers=frozenset(("Player",)),
+                                         before_sequence=recent[0]["timeline_sequence"])
+        self.assertEqual([row["message_id"] for row in older], list(map(str, range(10))))
 
     def test_hidden_revised_restored_and_reset_views_match_reconstruction(self):
         first = self.add(1, ("A", "B"))

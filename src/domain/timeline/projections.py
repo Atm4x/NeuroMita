@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from heapq import nlargest
 from typing import Iterable
 
 from .models import CausalRelation, EventKind, JsonDocument, TimelineEvent
@@ -67,6 +68,8 @@ class ProjectedMessage:
     learned_at: int
     sequence: int
     document: JsonDocument
+    speaker: str | None
+    has_content: bool
 
 
 class CharacterMessageProjection:
@@ -83,8 +86,10 @@ class CharacterMessageProjection:
     def _record(self, message: dict) -> ProjectedMessage:
         document = JsonDocument(message)
         self.estimated_bytes += len(document.canonical.encode("utf-8"))
-        return ProjectedMessage(message["timeline_event_id"], message["message_id"],
-                                message["timeline_learned_at"], message["timeline_sequence"], document)
+        return ProjectedMessage(
+            message["timeline_event_id"], message["message_id"], message["timeline_learned_at"],
+            message["timeline_sequence"], document, message.get("speaker"), bool(message.get("content")),
+        )
 
     def observe(self, item: KnownEvent) -> None:
         event = item.event
@@ -140,6 +145,18 @@ class CharacterMessageProjection:
     def messages(self, *, message_ids: set[str] | None = None) -> tuple[dict, ...]:
         return tuple(record.document.to_dict() for record in self._records()
                      if message_ids is None or record.message_id in message_ids)
+
+    def page_before(self, *, limit: int, before_sequence: int | None, speakers: frozenset[str]) -> tuple[dict, ...]:
+        """Bounded oldest-to-newest result by originating event sequence.
+
+        A late disclosure changes when a fact became visible, not its place in
+        the transcript. Decode full messages only for the bounded result.
+        """
+        eligible = (record for record in self._visible.values()
+                    if record.has_content and record.speaker in speakers
+                    and (before_sequence is None or record.sequence < before_sequence))
+        page = nlargest(limit, eligible, key=lambda record: record.sequence)
+        return tuple(record.document.to_dict() for record in reversed(page))
 
     def page(self, limit: int, offset: int = 0) -> tuple[dict, ...]:
         records = self._records()

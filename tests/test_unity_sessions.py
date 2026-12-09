@@ -494,7 +494,7 @@ class UnitySessionTests(unittest.TestCase):
 
         active, revision, transcript, roster = self.service.desktop_hardcore_view()
         self.assertTrue(active)
-        self.assertEqual((transcript[0].speaker, transcript[0].content), ("Kind", "Persisted reply"))
+        self.assertEqual((transcript.rows[0].speaker, transcript.rows[0].content), ("Kind", "Persisted reply"))
         self.assertEqual(roster, ((actor.owner_id, "Kind"),))
         self.assertEqual(self.service.desktop_hardcore_view(known_revision=revision), (True, revision, None, roster))
 
@@ -519,14 +519,65 @@ class UnitySessionTests(unittest.TestCase):
 
         active, rev, lines, roster = self.service.desktop_hardcore_view(actor_owner=a.owner_id)
         self.assertTrue(active)
-        self.assertEqual([x.content for x in lines], ["Only A", "Shared player line"])
+        self.assertEqual([x.content for x in lines.rows], ["Only A", "Shared player line"])
         self.assertEqual(roster, ((a.owner_id, "Kind"), (b.owner_id, "Kind")))
         self.assertEqual([x.content for x in self.service.desktop_hardcore_view(
             known_revision=rev, actor_owner=b.owner_id,
-        )[2]], ["Only B", "Shared player line"])
-        self.assertEqual(self.service.desktop_hardcore_view(actor_owner="unknown-exact-owner")[2], ())
-        self.assertEqual([x.content for x in self.service.desktop_hardcore_view()[2]],
+        )[2].rows], ["Only B", "Shared player line"])
+        self.assertEqual(self.service.desktop_hardcore_view(actor_owner="unknown-exact-owner")[2].rows, ())
+        self.assertEqual([x.content for x in self.service.desktop_hardcore_view()[2].rows],
                          ["Only A", "Only B", "Shared player line"])
+
+    def test_desktop_paging_keeps_cursors_exact_and_checks_current_visibility(self):
+        self.prepare_hardcore("iron-start")
+        run = self.finish("iron-start")
+        session, branch = run["target_session_id"], run["target_branch_id"]
+        a = self.service.bind_actor_memory(session, branch, "exact_a", "Kind")
+        b = self.service.bind_actor_memory(session, branch, "exact_b", "Kind")
+        timeline = self.runtime.timeline
+
+        def spoken(actor, text):
+            timeline.publish(EventKind.CHARACTER_MESSAGE, {"content": text},
+                             actor_id=actor.owner_id, observers=(actor.owner_id,), key=text)
+
+        spoken(a, "A1")
+        spoken(b, "B1")
+        shared = timeline.publish(EventKind.PLAYER_MESSAGE, {"content": "Shared"},
+                                  actor_id="Player", observers=(a.owner_id, b.owner_id), key="shared")
+        spoken(a, "A2")
+        spoken(b, "B2")
+        with patch.object(self.runtime.history_queries, "messages",
+                          side_effect=AssertionError("Paging must not materialize the full transcript")):
+            def page(cursor=None, owner=""):
+                return self.service.desktop_hardcore_view(cursor=cursor, actor_owner=owner, page_size=2)[2]
+
+            def text(result):
+                return [row.content for row in result.rows]
+
+            newest = page()
+            self.assertEqual(text(newest), ["A2", "B2"])
+            older = page(newest.older)
+            self.assertEqual(text(older), ["B1", "Shared"])
+            self.assertEqual(text(page(older.older)), ["A1"])
+            self.assertIsNone(page(older.older).older)
+
+            spoken(a, "A3")
+            self.assertEqual(text(page(newest.older)), ["B1", "Shared"])
+            timeline.publish(EventKind.MESSAGE_HIDDEN, {"event_ids": [shared.event_id]},
+                             observers=(a.owner_id, b.owner_id), key="hide-shared")
+            self.assertEqual(text(page(newest.older)), ["A1", "B1"])
+            exact_b = page(newest.older, b.owner_id)
+            self.assertEqual(text(exact_b), ["B1", "B2"])
+            self.assertIsNone(exact_b.cursor)
+            wrong_session = page(replace(newest.older, session_id="elsewhere"))
+            self.assertEqual(text(wrong_session), ["B2", "A3"])
+            self.assertIsNone(wrong_session.cursor)
+
+            self.service.reset_actor_memory(session, branch, "exact_b", "expire-b", "Kind")
+            after_reset = page(newest.older)
+            self.assertEqual(text(after_reset), ["A2", "A3"])
+            self.assertIsNone(after_reset.cursor)
+            self.assertEqual(text(page(owner=b.owner_id)), [])
 
     def test_desktop_reply_details_use_only_the_exact_saved_turn(self):
         self.prepare_hardcore("iron-start")
@@ -563,7 +614,7 @@ class UnitySessionTests(unittest.TestCase):
                 {"type": "actor.reload", "payload": {"hidden": "PRIVATE arguments"}}
             ]}],
         })
-        lines = self.service.desktop_hardcore_view()[2]
+        lines = self.service.desktop_hardcore_view()[2].rows
         refs = {row.reply.event_id: row.reply for row in lines if row.reply}
         self.assertIsNone(next(row for row in lines if row.speaker == "Player").reply)
         a_ref = refs[a_reply.event_id]

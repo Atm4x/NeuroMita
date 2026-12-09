@@ -10,7 +10,7 @@ from controllers.gui.intent_view_model import IntentViewModel
 from core.events import Events, get_event_bus
 from core.services import services, use
 from managers.prompt_catalogue_manager import list_prompt_sets
-from domain.hardcore_chat import HardcoreReplyRef
+from domain.hardcore_chat import HardcoreReplyRef, HardcoreTranscriptPage
 from services.contracts import (
     ApiPresetService,
     CaptureService,
@@ -22,6 +22,7 @@ from services.contracts import (
 )
 from services.unity_sessions import UnitySessions
 from ui.widgets.chat_panel_presentation import (
+    ChatHardcorePageRequested,
     ChatHardcorePerspectiveSelected,
     ChatHardcoreReplyContextLoaded,
     ChatHardcoreReplyContextRequested,
@@ -111,7 +112,17 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             if (self.state.read_only and self.state.hardcore_owner != owner_id
                     and (not owner_id or owner_id in dict(self.state.hardcore_roster))):
                 self._hardcore_revision = None
-                self.update_state(hardcore_owner=owner_id, hardcore_transcript=())
+                self.update_state(hardcore_owner=owner_id, hardcore_transcript=(),
+                                  hardcore_cursor=None, hardcore_older=None)
+                self._refresh_hardcore_view()
+            return
+        if isinstance(intent, ChatHardcorePageRequested):
+            if not self.state.read_only or (intent.older and self.state.hardcore_older is None):
+                return
+            cursor = self.state.hardcore_older if intent.older else None
+            if cursor != self.state.hardcore_cursor:
+                self._hardcore_revision = None
+                self.update_state(hardcore_cursor=cursor, hardcore_older=None, hardcore_transcript=())
                 self._refresh_hardcore_view()
             return
         if isinstance(intent, ChatRefreshHardcore):
@@ -145,16 +156,19 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         if isinstance(intent, ChatCaptureScreenRequested):
             self._capture_screen()
 
-    def _set_hardcore_view(self, selected: bool, active: bool, *, transcript=None, roster=None) -> None:
-        projection = self.state.hardcore_transcript if transcript is None else transcript
+    def _set_hardcore_view(self, selected: bool, active: bool, *, page: HardcoreTranscriptPage | None = None,
+                           roster=None) -> None:
+        projection = self.state.hardcore_transcript if page is None else page.rows
+        cursor = self.state.hardcore_cursor if page is None else page.cursor
+        older = self.state.hardcore_older if page is None else page.older
         choices = self.state.hardcore_roster if roster is None else roster
         owner_id = self.state.hardcore_owner
         if not (selected or active):
             self._hardcore_revision = None
-            projection, choices, owner_id = (), (), ""
-        if (selected, active, projection, choices, owner_id) == (
+            projection, choices, owner_id, cursor, older = (), (), "", None, None
+        if (selected, active, projection, choices, owner_id, cursor, older) == (
             self.state.hardcore_selected, self.state.hardcore_active, self.state.hardcore_transcript,
-            self.state.hardcore_roster, self.state.hardcore_owner,
+            self.state.hardcore_roster, self.state.hardcore_owner, self.state.hardcore_cursor, self.state.hardcore_older,
         ):
             return
         entering_read_only = (selected or active) and not self.state.read_only
@@ -164,34 +178,39 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             if speech is not None:
                 speech.release_radio_capture(self._capture_session)
         self.update_state(hardcore_selected=selected, hardcore_active=active,
-                          hardcore_transcript=projection, hardcore_roster=choices, hardcore_owner=owner_id)
+                          hardcore_transcript=projection, hardcore_roster=choices, hardcore_owner=owner_id,
+                          hardcore_cursor=cursor, hardcore_older=older)
 
     def _refresh_hardcore_view(self) -> None:
         selected = self.state.hardcore_selected
         owner_id = self.state.hardcore_owner
+        cursor = self.state.hardcore_cursor
         revision = self._hardcore_revision
 
         def worker():
             sessions = services().get_optional(UnitySessions)
             if sessions is None:
-                return False, None, (), ()
+                return False, None, HardcoreTranscriptPage(), ()
             return sessions.desktop_hardcore_view(
-                transcript=selected, known_revision=revision, actor_owner=owner_id,
+                transcript=selected, known_revision=revision, actor_owner=owner_id, cursor=cursor,
             )
 
         def applied(result):
-            active, new_revision, transcript, roster = result
-            if (selected, owner_id) != (self.state.hardcore_selected, self.state.hardcore_owner):
+            active, new_revision, page, roster = result
+            if (selected, owner_id, cursor) != (
+                self.state.hardcore_selected, self.state.hardcore_owner, self.state.hardcore_cursor,
+            ):
                 return
             read_only = selected or active
-            if read_only and transcript is not None:
+            if read_only and page is not None:
                 self._hardcore_revision = new_revision
-            self._set_hardcore_view(selected, active, transcript=transcript, roster=roster)
+            self._set_hardcore_view(selected, active, page=page, roster=roster)
             # If a run or actor epoch changed, the former exact owner ceased
             # to exist. Do not retain or relabel its rows in the new view.
             if read_only and owner_id and owner_id not in dict(roster):
                 self._hardcore_revision = None
-                self.update_state(hardcore_owner="", hardcore_transcript=())
+                self.update_state(hardcore_owner="", hardcore_transcript=(),
+                                  hardcore_cursor=None, hardcore_older=None)
                 self._refresh_hardcore_view()
 
         self.run_coalesced("desktop-hardcore-view", worker, applied)

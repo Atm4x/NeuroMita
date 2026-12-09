@@ -25,9 +25,11 @@ from localization.live import register, tr_set
 from ui.chat.chat_widget import ChatWidget
 from ui.chat.dialogue_presentation import format_conversation_title, format_runtime_source
 from ui.chat.message_widget import MessageWidget
+from domain.hardcore_chat import HARDCORE_CHAT_PAGE_SIZE
 from ui.widgets.chat_panel_presentation import (
     ChatCaptureScreenRequested,
     ChatClearStagedRequested,
+    ChatHardcorePageRequested,
     ChatHardcorePerspectiveSelected,
     ChatHardcoreReplyContextLoaded,
     ChatHardcoreReplyContextRequested,
@@ -132,6 +134,11 @@ class ChatPanel(QWidget):
             self._hardcore_chat.setVisible(read_only)
             self._hardcore_perspective.setVisible(read_only and bool(state.hardcore_roster))
             self._read_only_notice.setVisible(read_only)
+            self._hardcore_older_button.setVisible(read_only and state.hardcore_older is not None)
+            self._hardcore_latest_button.setVisible(read_only and state.hardcore_cursor is not None)
+            self._hardcore_page_actions.setVisible(
+                read_only and (state.hardcore_cursor is not None or state.hardcore_older is not None)
+            )
             if read_only:
                 self._conversation_title_label.setText(_("Диалог в хардкоре", "Hardcore conversation"))
                 self._conversation_source_label.hide()
@@ -190,7 +197,7 @@ class ChatPanel(QWidget):
         bar = chat.verticalScrollBar()
         follow_end = not old or bar.value() >= bar.maximum() - 20
         old_position = bar.value()
-        # A regular poll appends messages or slides the 200-row window. Keep
+        # A regular poll appends messages or slides the visible page. Keep
         # surviving widgets (including text selections) in either case.
         start = 0
         if not restyle and old and messages:
@@ -743,7 +750,7 @@ class ChatPanel(QWidget):
 
         # Keep the two timeline projections physically separate: live Sandbox
         # callbacks stay bound to chat_window and cannot write into Hardcore.
-        self._hardcore_chat = ChatWidget(max_messages=200)
+        self._hardcore_chat = ChatWidget(max_messages=HARDCORE_CHAT_PAGE_SIZE)
         self._hardcore_chat.setObjectName("ChatHardcoreConversation")
         self._shown_hardcore_rows = ()
         self._hardcore_presentation = None
@@ -752,6 +759,19 @@ class ChatPanel(QWidget):
         self._hardcore_scroll_timer.setSingleShot(True)
         self._hardcore_scroll_timer.timeout.connect(self._restore_hardcore_scroll)
         layout.addWidget(self._hardcore_chat, 1)
+        self._hardcore_page_actions = QWidget()
+        page_actions = QHBoxLayout(self._hardcore_page_actions)
+        page_actions.setContentsMargins(0, 0, 0, 0)
+        self._hardcore_older_button = tr_set(QPushButton(), "Более ранние", "Older messages", "setText")
+        self._hardcore_latest_button = tr_set(QPushButton(), "К последним", "Latest messages", "setText")
+        for button, older in ((self._hardcore_older_button, True), (self._hardcore_latest_button, False)):
+            button.setObjectName("ChatStripGhostButton")
+            button.clicked.connect(
+                lambda _checked=False, older=older: self._view_model.dispatch(ChatHardcorePageRequested(older))
+            )
+            page_actions.addWidget(button)
+        page_actions.addStretch()
+        layout.addWidget(self._hardcore_page_actions)
         self._read_only_notice = tr_set(QLabel(), "Только просмотр. Писать можно в игре.",
                                         "Read only. Send messages in the game.", "setText")
         self._read_only_notice.setObjectName("ChatStripSourceBadge")

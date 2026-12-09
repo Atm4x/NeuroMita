@@ -188,6 +188,18 @@ class TimelineHistoryQueries:
             return ()
         return self._query(branch_id, character_id, None, lambda projection: projection.page(limit, offset))
 
+    def page_before(
+        self, branch_id: str, character_id: str, *, limit: int, speakers: frozenset[str],
+        before_sequence: int | None = None, through: int | None = None,
+    ) -> tuple[dict, ...]:
+        if (type(limit) is not int or limit <= 0
+                or (before_sequence is not None and (type(before_sequence) is not int or before_sequence <= 0))):
+            return ()
+        return self._query(
+            branch_id, character_id, through,
+            lambda projection: projection.page_before(limit=limit, before_sequence=before_sequence, speakers=speakers),
+        )
+
     def count(self, branch_id: str, character_id: str) -> int:
         return self._query(branch_id, character_id, None, lambda projection: projection.count)
 

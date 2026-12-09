@@ -438,6 +438,33 @@ def test_hardcore_poll_reuses_bubbles_but_never_leaves_removed_messages(app):
     panel.close()
 
 
+def test_hardcore_page_navigation_is_read_only_and_limited_to_current_mode(app):
+    from domain.hardcore_chat import HardcoreTranscriptCursor
+    from ui.widgets.chat_panel_presentation import ChatHardcorePageRequested
+
+    vm = ComposerViewModel()
+    actions = ChatPanelActions(*(Mock() for _ in range(7)))
+    panel = ChatPanel(None, vm, actions)
+    panel.show()
+    cursor = HardcoreTranscriptCursor("session", "branch", ("actor",), 42)
+    panel.render(replace(vm.state, hardcore_selected=True, hardcore_older=cursor))
+    app.processEvents()
+    assert panel._hardcore_older_button.isVisible()
+    assert panel._hardcore_latest_button.isHidden()
+    panel._hardcore_older_button.click()
+    assert vm.dispatch.call_args.args[0] == ChatHardcorePageRequested(older=True)
+    panel.render(replace(vm.state, hardcore_selected=True, hardcore_cursor=cursor))
+    assert panel._hardcore_older_button.isHidden()
+    assert panel._hardcore_latest_button.isVisible()
+    panel._hardcore_latest_button.click()
+    assert vm.dispatch.call_args.args[0] == ChatHardcorePageRequested(older=False)
+    panel.render(vm.state)
+    assert panel._hardcore_page_actions.isHidden()
+    actions.send_message.assert_not_called()
+    actions.clear_chat.assert_not_called()
+    panel.close()
+
+
 def test_hardcore_response_only_dialog_has_no_prompt_or_raw_dump(app):
     from ui.dialogs.context_viewer_dialog import ContextViewerDialog
 

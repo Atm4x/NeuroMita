@@ -9,7 +9,9 @@ import sqlite3
 from threading import RLock, get_ident
 from uuid import NAMESPACE_URL, uuid5
 
-from domain.hardcore_chat import HardcoreReplyRef, HardcoreTranscriptRow
+from domain.hardcore_chat import (
+    HARDCORE_CHAT_PAGE_SIZE, HardcoreReplyRef, HardcoreTranscriptCursor, HardcoreTranscriptPage, HardcoreTranscriptRow,
+)
 from domain.timeline import EventKind, InvalidTimelineOperation, JsonDocument, TimelineConflict, TimelineNotFound
 from .session_timeline import SessionTimeline
 from .unity_timeline import UnityTimelineIngress
@@ -416,30 +418,40 @@ class UnitySessions:
             for actor, template, epoch in self.store.actor_memory_view(branch.session_id)
         }
 
-    def desktop_hardcore_view(self, *, transcript=False, known_revision=None, actor_owner=""):
-        """Read only the selected run and optionally its exact actor-memory owner."""
+    def desktop_hardcore_view(self, *, transcript=False, known_revision=None, actor_owner="",
+                              cursor: HardcoreTranscriptCursor | None = None,
+                              page_size: int = HARDCORE_CHAT_PAGE_SIZE):
+        """Read one exact, current-visibility page of the selected Hardcore run."""
         with self._lock:
             active_hardcore, branch = self._desktop_hardcore_branch(transcript=transcript)
             if branch is None:
-                return active_hardcore, None, () if transcript else None, ()
+                return active_hardcore, None, HardcoreTranscriptPage() if transcript else None, ()
 
             actors = self._desktop_hardcore_owners(branch)
             roster = tuple(actors.items())
-            revision = (branch.branch_id, branch.head_sequence, roster, actor_owner)
+            owners = (actor_owner,) if actor_owner else tuple(actors)
+            scope = (branch.session_id, branch.branch_id, owners)
+            if cursor is not None and (
+                (cursor.session_id, cursor.branch_id, cursor.owners) != scope
+                or type(cursor.before_sequence) is not int
+                or not 0 < cursor.before_sequence <= branch.head_sequence
+            ):
+                cursor = None
+            limit = max(1, min(page_size, HARDCORE_CHAT_PAGE_SIZE))
+            revision = (branch.branch_id, branch.head_sequence, roster, actor_owner, cursor, limit)
             if revision == known_revision:
                 return active_hardcore, revision, None, roster
             if actor_owner and actor_owner not in actors:
-                return active_hardcore, revision, (), roster
+                return active_hardcore, revision, HardcoreTranscriptPage(), roster
 
             rows = {}
-            owners = (actor_owner,) if actor_owner else tuple(actors)
             for owner in owners:
-                for item in self.runtime.history_queries.messages(
+                for item in self.runtime.history_queries.page_before(
                     branch.branch_id, owner, through=branch.head_sequence,
+                    limit=limit + 1, speakers=frozenset(("Player", owner)),
+                    before_sequence=cursor.before_sequence if cursor else None,
                 ):
-                    speaker = item.get("speaker")
-                    if speaker not in ("Player", owner) or not item.get("content"):
-                        continue
+                    speaker = item["speaker"]
                     sequence = item["timeline_sequence"]
                     reply = (
                         HardcoreReplyRef(branch.session_id, branch.branch_id, owner, item["timeline_event_id"])
@@ -449,7 +461,9 @@ class UnitySessions:
                         sequence, item.get("time", ""),
                         actors[owner] if speaker == owner else "Player", str(item["content"]), reply,
                     )
-            return active_hardcore, revision, tuple(sorted(rows.values())[-200:]), roster
+            page_rows = tuple(sorted(rows.values())[-limit:])
+            older = HardcoreTranscriptCursor(*scope, page_rows[0].sequence) if len(rows) > limit else None
+            return active_hardcore, revision, HardcoreTranscriptPage(page_rows, cursor, older), roster
 
     def desktop_hardcore_reply_details(self, ref: HardcoreReplyRef, *, transcript=False, actor_owner=""):
         """Return safe facts recorded with this reply, never the prompt or raw snapshot."""
