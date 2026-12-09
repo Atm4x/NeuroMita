@@ -26,6 +26,11 @@ class ChatPanelState:
     hardcore_selected: bool = False
     hardcore_active: bool = False
     hardcore_transcript: tuple[tuple[int, str, str, str], ...] = ()
+    hardcore_roster: tuple[tuple[str, str], ...] = ()
+    hardcore_owner: str = ""
+    chat_font_size: int = 12
+    chat_max_bubble_width: int = 600
+    show_chat_timestamps: bool = True
 
     @property
     def read_only(self) -> bool:
@@ -59,6 +64,11 @@ class ChatPanelActions:
 @dataclass(frozen=True, slots=True)
 class ChatModeSelected(UiIntent):
     hardcore: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ChatHardcorePerspectiveSelected(UiIntent):
+    owner_id: str
 
 
 @dataclass(frozen=True, slots=True)

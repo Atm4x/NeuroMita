@@ -21,6 +21,7 @@ from services.contracts import (
 )
 from services.unity_sessions import UnitySessions
 from ui.widgets.chat_panel_presentation import (
+    ChatHardcorePerspectiveSelected,
     ChatModeSelected,
     ChatRefreshHardcore,
     ChatCaptureScreenRequested,
@@ -87,7 +88,8 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             self._settings.subscribe(
                 self._on_setting_changed,
                 keys=("AUTO_ATTACH_IMAGES", "ENABLE_CAMERA_CAPTURE", "LAST_API_PRESET_ID",
-                      "MIC_ACTIVE", "ASR_INPUT_MODE"),
+                      "MIC_ACTIVE", "ASR_INPUT_MODE", "CHAT_FONT_SIZE",
+                      "CHAT_MAX_BUBBLE_WIDTH", "SHOW_CHAT_TIMESTAMPS"),
             )
         )
 
@@ -100,6 +102,14 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         if isinstance(intent, ChatModeSelected):
             self._set_hardcore_view(intent.hardcore, self.state.hardcore_active)
             self._refresh_hardcore_view()
+            return
+        if isinstance(intent, ChatHardcorePerspectiveSelected):
+            owner_id = intent.owner_id
+            if (self.state.read_only and self.state.hardcore_owner != owner_id
+                    and (not owner_id or owner_id in dict(self.state.hardcore_roster))):
+                self._hardcore_revision = None
+                self.update_state(hardcore_owner=owner_id, hardcore_transcript=())
+                self._refresh_hardcore_view()
             return
         if isinstance(intent, ChatRefreshHardcore):
             self._refresh_hardcore_view()
@@ -129,8 +139,17 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         if isinstance(intent, ChatCaptureScreenRequested):
             self._capture_screen()
 
-    def _set_hardcore_view(self, selected: bool, active: bool) -> None:
-        if (selected, active) == (self.state.hardcore_selected, self.state.hardcore_active):
+    def _set_hardcore_view(self, selected: bool, active: bool, *, transcript=None, roster=None) -> None:
+        projection = self.state.hardcore_transcript if transcript is None else transcript
+        choices = self.state.hardcore_roster if roster is None else roster
+        owner_id = self.state.hardcore_owner
+        if not (selected or active):
+            self._hardcore_revision = None
+            projection, choices, owner_id = (), (), ""
+        if (selected, active, projection, choices, owner_id) == (
+            self.state.hardcore_selected, self.state.hardcore_active, self.state.hardcore_transcript,
+            self.state.hardcore_roster, self.state.hardcore_owner,
+        ):
             return
         entering_read_only = (selected or active) and not self.state.read_only
         if entering_read_only:
@@ -138,25 +157,36 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             speech = services().get_optional(SpeechService)
             if speech is not None:
                 speech.release_radio_capture(self._capture_session)
-        self.update_state(hardcore_selected=selected, hardcore_active=active)
+        self.update_state(hardcore_selected=selected, hardcore_active=active,
+                          hardcore_transcript=projection, hardcore_roster=choices, hardcore_owner=owner_id)
 
     def _refresh_hardcore_view(self) -> None:
         selected = self.state.hardcore_selected
+        owner_id = self.state.hardcore_owner
         revision = self._hardcore_revision
 
         def worker():
             sessions = services().get_optional(UnitySessions)
             if sessions is None:
-                return False, None, ()
-            return sessions.desktop_hardcore_view(transcript=selected, known_revision=revision)
+                return False, None, (), ()
+            return sessions.desktop_hardcore_view(
+                transcript=selected, known_revision=revision, actor_owner=owner_id,
+            )
 
         def applied(result):
-            active, new_revision, transcript = result
-            self._set_hardcore_view(self.state.hardcore_selected, active)
-            if self.state.read_only and transcript is not None:
+            active, new_revision, transcript, roster = result
+            if (selected, owner_id) != (self.state.hardcore_selected, self.state.hardcore_owner):
+                return
+            read_only = selected or active
+            if read_only and transcript is not None:
                 self._hardcore_revision = new_revision
-                if transcript != self.state.hardcore_transcript:
-                    self.update_state(hardcore_transcript=transcript)
+            self._set_hardcore_view(selected, active, transcript=transcript, roster=roster)
+            # If a run or actor epoch changed, the former exact owner ceased
+            # to exist. Do not retain or relabel its rows in the new view.
+            if read_only and owner_id and owner_id not in dict(roster):
+                self._hardcore_revision = None
+                self.update_state(hardcore_owner="", hardcore_transcript=())
+                self._refresh_hardcore_view()
 
         self.run_coalesced("desktop-hardcore-view", worker, applied)
 
@@ -189,6 +219,9 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
                     blocked=reason is not None,
                 ),
                 revision=self.state.revision + 1,
+                chat_font_size=int(self._settings.get("CHAT_FONT_SIZE", 12)),
+                chat_max_bubble_width=int(self._settings.get("CHAT_MAX_BUBBLE_WIDTH", 600)),
+                show_chat_timestamps=bool(self._settings.get("SHOW_CHAT_TIMESTAMPS", True)),
             )
 
         self.run_coalesced("chat-composer-state", worker, applied)

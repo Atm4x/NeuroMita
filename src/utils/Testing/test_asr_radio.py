@@ -349,7 +349,8 @@ def test_hardcore_chat_can_read_and_refresh_but_cannot_send_or_clear(app):
     from PyQt6.QtCore import Qt
     from PyQt6.QtTest import QTest
 
-    from ui.widgets.chat_panel_presentation import ChatModeSelected, ChatRefreshHardcore
+    from ui.chat.message_widget import MessageWidget
+    from ui.widgets.chat_panel_presentation import ChatHardcorePerspectiveSelected, ChatModeSelected, ChatRefreshHardcore
 
     vm = ComposerViewModel()
     actions = ChatPanelActions(*(Mock() for _ in range(7)))
@@ -358,19 +359,71 @@ def test_hardcore_chat_can_read_and_refresh_but_cannot_send_or_clear(app):
     panel._hardcore_mode.click()
     assert vm.dispatch.call_args.args[0] == ChatModeSelected(True)
     panel.render(replace(vm.state, hardcore_selected=True, can_send=True, active_generation_count=1,
-                         hardcore_transcript=((1, "12:00", "Kind", "Hello from the game"),)))
+                         hardcore_roster=(("exact-a", "Kind"), ("exact-b", "Kind")),
+                         hardcore_transcript=((1, "12:00", "Player", "Hello from the game"),
+                                              (2, "12:01", "Kind", "I heard you."),
+                                              (3, "12:01", "Crazy", "I heard you, too."))))
     app.processEvents()
-    assert panel._transcript.isVisible() and panel._transcript.isReadOnly()
-    assert "Hello from the game" in panel._transcript.toPlainText()
+    assert panel._hardcore_chat.isVisible() and panel.chat_window.isHidden()
+    bubbles = panel._hardcore_chat._messages
+    assert all(isinstance(bubble, MessageWidget) for bubble in bubbles)
+    assert [bubble._role for bubble in bubbles] == ["user", "assistant", "assistant"]
+    assert [bubble._speaker_name for bubble in bubbles[1:]] == ["Kind", "Crazy"]
+    assert bubbles[0].get_text() == "Hello from the game"
+    for bubble in bubbles:
+        bubble.set_message_id("not-editable")
+        bubble.set_error("not-retriable")
+        assert bubble._body._text_label.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse
+        assert bubble._error_btn.isHidden()
+        assert len(bubble._build_context_menu().actions()) == 1
+        assert bubble._build_context_menu().actions()[0].text() in ("Copy all", "Копировать всё")
+    assert panel._hardcore_perspective.itemText(1) != panel._hardcore_perspective.itemText(2)
+    assert panel._hardcore_perspective.itemData(2) == "exact-b"
+    panel._hardcore_perspective.setCurrentIndex(2)
+    assert vm.dispatch.call_args.args[0] == ChatHardcorePerspectiveSelected("exact-b")
     assert panel._composer.isHidden() and panel._clear_button.isHidden()
+    assert not panel.send_button.isEnabled()
     QTest.keyClick(panel.user_entry, Qt.Key.Key_Return)
     panel._on_send_button_clicked()
     actions.send_message.assert_not_called()
     actions.cancel_active_generations.assert_not_called()
+    panel._clear_button.click()
+    actions.clear_chat.assert_not_called()
     panel._refresh_history()
     assert isinstance(vm.dispatch.call_args.args[0], ChatRefreshHardcore)
     panel.render(replace(vm.state, hardcore_active=True))
     assert not panel._sandbox_mode.isEnabled()
     panel.render(replace(vm.state, can_send=True))
-    assert panel._composer.isVisible() and panel._transcript.isHidden()
+    assert panel._composer.isVisible() and panel._hardcore_chat.isHidden()
+    assert panel._hardcore_chat.message_count() == 0
+    panel.close()
+
+
+def test_hardcore_poll_reuses_bubbles_but_never_leaves_removed_messages(app):
+    from ui.chat.message_widget import MessageWidget
+    from ui.widgets.chat_panel_presentation import ChatPanelActions
+
+    vm = ComposerViewModel()
+    actions = ChatPanelActions(*(Mock() for _ in range(7)))
+    panel = ChatPanel(None, vm, actions)
+    panel.show()
+    sandbox_row = MessageWidget(content_text="Only in Sandbox")
+    panel.chat_window.add_message_widget(sandbox_row)
+    rows = ((1, "12:00", "Kind", "First"), (2, "12:01", "Crazy", "Second"))
+    state = replace(vm.state, hardcore_selected=True, hardcore_transcript=rows)
+    panel.render(state)
+    first, second = panel._hardcore_chat._messages
+
+    panel.render(replace(state, hardcore_transcript=rows + ((3, "12:02", "Player", "Third"),)))
+    assert panel._hardcore_chat._messages[:2] == [first, second]
+    panel.render(replace(state, hardcore_transcript=rows[1:] + ((3, "12:02", "Player", "Third"),)))
+    assert panel._hardcore_chat._messages[0] is second
+    assert first.isHidden()
+
+    panel.render(replace(state, hardcore_transcript=rows[1:]))
+    assert [m.get_text() for m in panel._hardcore_chat._messages] == ["Second"]
+    assert panel.chat_window._messages == [sandbox_row]
+    panel.render(vm.state)
+    assert panel._hardcore_chat.message_count() == 0
+    assert panel.chat_window._messages == [sandbox_row]
     panel.close()

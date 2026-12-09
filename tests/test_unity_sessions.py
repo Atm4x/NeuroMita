@@ -491,10 +491,11 @@ class UnitySessionTests(unittest.TestCase):
         self.assertEqual(self.runtime.timeline.event(message.event_id), message)
         self.service.assert_actor_memory(actor)
 
-        active, revision, transcript = self.service.desktop_hardcore_view()
+        active, revision, transcript, roster = self.service.desktop_hardcore_view()
         self.assertTrue(active)
         self.assertEqual(transcript[0][2:], ("Kind", "Persisted reply"))
-        self.assertEqual(self.service.desktop_hardcore_view(known_revision=revision), (True, revision, None))
+        self.assertEqual(roster, ((actor.owner_id, "Kind"),))
+        self.assertEqual(self.service.desktop_hardcore_view(known_revision=revision), (True, revision, None, roster))
 
         other = "hc_actor_" + "a" * 64 + "_0"
         self.runtime.timeline.publish(EventKind.CHARACTER_MESSAGE, {"content": "Wrong actor"},
@@ -502,6 +503,29 @@ class UnitySessionTests(unittest.TestCase):
         with self.assertRaises(InvalidTimelineOperation):
             self.call("reconnect", operation_id="unproven-actor", expected_branch_id=branch,
                       kind="resume", snapshot=snapshot)
+
+    def test_read_only_desktop_perspective_filters_exact_actor_even_for_same_character(self):
+        self.prepare_hardcore("iron-start")
+        run = self.finish("iron-start")
+        session, branch = run["target_session_id"], run["target_branch_id"]
+        a = self.service.bind_actor_memory(session, branch, "exact_a", "Kind")
+        b = self.service.bind_actor_memory(session, branch, "exact_b", "Kind")
+        for actor, content in ((a, "Only A"), (b, "Only B")):
+            self.runtime.timeline.publish(EventKind.CHARACTER_MESSAGE, {"content": content},
+                                          actor_id=actor.owner_id, observers=(actor.owner_id,), key=content)
+        self.runtime.timeline.publish(EventKind.PLAYER_MESSAGE, {"content": "Shared player line"},
+                                      actor_id="Player", observers=(a.owner_id, b.owner_id), key="shared-player")
+
+        active, rev, lines, roster = self.service.desktop_hardcore_view(actor_owner=a.owner_id)
+        self.assertTrue(active)
+        self.assertEqual([x[-1] for x in lines], ["Only A", "Shared player line"])
+        self.assertEqual(roster, ((a.owner_id, "Kind"), (b.owner_id, "Kind")))
+        self.assertEqual([x[-1] for x in self.service.desktop_hardcore_view(
+            known_revision=rev, actor_owner=b.owner_id,
+        )[2]], ["Only B", "Shared player line"])
+        self.assertEqual(self.service.desktop_hardcore_view(actor_owner="unknown-exact-owner")[2], ())
+        self.assertEqual([x[-1] for x in self.service.desktop_hardcore_view()[2]],
+                         ["Only A", "Only B", "Shared player line"])
 
     def test_direct_preview_only_reports_exact_text_and_admits_without_provider_evidence(self):
         normal = self.call("hardcore_readiness")

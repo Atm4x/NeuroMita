@@ -42,8 +42,9 @@ class ChatWidget(QFrame):
 
     status_dismissed = pyqtSignal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, max_messages: int = MAX_DISPLAYED_MESSAGES):
         super().__init__(parent)
+        self._max_messages = max_messages
         self.setObjectName("ChatWidgetFrame")
         self.setStyleSheet("""
             QFrame#ChatWidgetFrame {
@@ -197,7 +198,7 @@ class ChatWidget(QFrame):
             self._messages.append(widget)
 
         # Remove oldest widgets when limit is exceeded to prevent layout slowdown
-        while len(self._messages) > MAX_DISPLAYED_MESSAGES:
+        while len(self._messages) > self._max_messages:
             old = self._messages.pop(0)
             self._layout.removeWidget(old)
             old.deleteLater()
@@ -231,7 +232,13 @@ class ChatWidget(QFrame):
         if widget in self._messages:
             self._messages.remove(widget)
         self._layout.removeWidget(widget)
+        widget.hide()
         widget.deleteLater()
+
+    def remove_first_n_widgets(self, n: int):
+        """Drop rows from the start when a bounded history window advances."""
+        for widget in self._messages[:n]:
+            self.remove_widget(widget)
 
     def remove_last_n_widgets(self, n: int):
         """Remove the last N widgets from the chat (instantly, no full reload)."""
@@ -245,10 +252,8 @@ class ChatWidget(QFrame):
 
     def clear_messages(self):
         """Remove all message widgets."""
-        for w in self._messages:
-            self._layout.removeWidget(w)
-            w.deleteLater()
-        self._messages.clear()
+        for w in tuple(self._messages):
+            self.remove_widget(w)
 
     def scroll_to_bottom(self):
         bar = self._scroll.verticalScrollBar()

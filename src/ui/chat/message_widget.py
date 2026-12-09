@@ -421,8 +421,9 @@ class MessageWidget(QWidget):
     def __init__(self, role="assistant", speaker_name="", content_text="", show_avatar=True, font_size=12,
                  message_time="", show_timestamp=True, max_bubble_width=600, sample_id=None, message_id=None,
                  context_snapshot_id=None, show_rating_controls=False, rating_callback=None, parent=None,
-                 show_tail=True):
+                 show_tail=True, *, read_only=False):
         super().__init__(parent)
+        self._read_only = bool(read_only)
         self._role = role
         self._speaker_name = speaker_name
         self._font_size = font_size
@@ -432,7 +433,7 @@ class MessageWidget(QWidget):
         self._sample_id = sample_id
         self._context_snapshot_id = context_snapshot_id or None
         self._message_id = message_id
-        self._show_rating_controls = bool(show_rating_controls)
+        self._show_rating_controls = bool(show_rating_controls) and not self._read_only
         self._rating_callback = rating_callback
 
         self.setStyleSheet("background: transparent; border: none;")
@@ -496,6 +497,7 @@ class MessageWidget(QWidget):
         _nf.setPointSize(self._font_sm)
         _nf.setBold(True)
         self._name_label.setFont(_nf)
+        self._name_label.setTextFormat(Qt.TextFormat.PlainText)
         self._name_label.setText(speaker_name or "")
         name_row.addWidget(self._name_label)
 
@@ -573,6 +575,8 @@ class MessageWidget(QWidget):
         Клик по иконке (или пункт меню) шлёт retry_requested — «отправить снова».
         `reason` (причина от провайдера) добавляется в тултип отдельной строкой.
         """
+        if self._read_only:
+            return
         self._errored = True
         btn = getattr(self, "_error_btn", None)
         if btn is not None:
@@ -673,7 +677,7 @@ class MessageWidget(QWidget):
             self._rate_down_btn.setEnabled(False)
         except Exception: pass
 
-    def contextMenuEvent(self, event):
+    def _build_context_menu(self):
         menu = QMenu(self)
         menu.setStyleSheet("""
             QMenu { background-color: rgba(16,13,25,0.96); color: #f3edf6; border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 4px; }
@@ -681,13 +685,13 @@ class MessageWidget(QWidget):
             QMenu::item:selected { background-color: rgba(183, 75, 125,0.20); }
         """)
 
-        if getattr(self, "_errored", False):
+        if not self._read_only and getattr(self, "_errored", False):
             retry_action = QAction(_("Отправить снова", "Send again"), self)
             retry_action.triggered.connect(lambda: self.retry_requested.emit(self._message_id or ""))
             menu.addAction(retry_action)
             menu.addSeparator()
 
-        if self._role == "user":
+        if not self._read_only and self._role == "user":
             edit_action = QAction(_("Редактировать", "Edit"), self)
             edit_action.triggered.connect(lambda: self.edit_requested.emit(self._message_id or ""))
             menu.addAction(edit_action)
@@ -695,7 +699,7 @@ class MessageWidget(QWidget):
                 regen_from_action = QAction(_("Регенерировать отсюда", "Regenerate from here"), self)
                 regen_from_action.triggered.connect(lambda: self.regenerate_from_requested.emit(self._message_id))
                 menu.addAction(regen_from_action)
-        elif self._role in ("assistant", "system"):
+        elif not self._read_only and self._role in ("assistant", "system"):
             if self._role == "assistant":
                 regen_action = QAction(_("Регенерировать", "Regenerate"), self)
                 regen_action.triggered.connect(lambda: self.regenerate_requested.emit(self._message_id or ""))
@@ -721,13 +725,16 @@ class MessageWidget(QWidget):
         copy_action.triggered.connect(lambda: self._on_copy())
         menu.addAction(copy_action)
 
-        if self._message_id:
+        if not self._read_only and self._message_id:
             menu.addSeparator()
             del_action = QAction(_("Удалить", "Delete"), self)
             del_action.triggered.connect(lambda: self.delete_requested.emit(self._message_id))
             menu.addAction(del_action)
 
-        menu.exec(event.globalPos())
+        return menu
+
+    def contextMenuEvent(self, event):
+        self._build_context_menu().exec(event.globalPos())
 
     def _on_copy(self):
         text = self.get_text()

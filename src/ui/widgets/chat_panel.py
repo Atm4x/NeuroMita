@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import base64
+from collections import Counter
 
 import qtawesome as qta
 
-from PyQt6.QtCore import QBuffer, QEvent, QIODevice, QPoint, QRectF, QSize, Qt
+from PyQt6.QtCore import QBuffer, QEvent, QIODevice, QPoint, QRectF, QSize, Qt, QTimer
 from PyQt6.QtGui import QColor, QIcon, QKeyEvent, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -15,18 +16,19 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSizePolicy,
-    QTextBrowser,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
-from localization.live import tr_set
+from localization.live import register, tr_set
 from ui.chat.chat_widget import ChatWidget
 from ui.chat.dialogue_presentation import format_conversation_title, format_runtime_source
+from ui.chat.message_widget import MessageWidget
 from ui.widgets.chat_panel_presentation import (
     ChatCaptureScreenRequested,
     ChatClearStagedRequested,
+    ChatHardcorePerspectiveSelected,
     ChatImagesStaged,
     ChatInputChanged,
     ChatMicrophoneToggled,
@@ -44,6 +46,7 @@ from ui.widgets.chat_panel_presentation import (
 from ui.widgets.image_preview_widget import ImagePreviewBar
 from ui.widgets.mita_status_widget import MitaStatusWidget
 from ui.widgets.microphone_button import MicrophoneButton
+from ui.widgets.tr_combobox import TRQComboBox
 from utils import _
 
 
@@ -87,6 +90,7 @@ class ChatPanel(QWidget):
 
         self.setObjectName("ChatWorkspace")
         self._build_ui()
+        register(self, lambda widget: widget._retranslate_hardcore())
         self._view_model.state_changed.connect(self.render)
         self._view_model.effect_emitted.connect(self._handle_effect)
         self.destroyed.connect(lambda *_: self._view_model.close())
@@ -123,12 +127,18 @@ class ChatPanel(QWidget):
             self._clear_button.setVisible(not read_only)
             self._composer.setVisible(not read_only)
             self.chat_window.setVisible(not read_only)
-            self._transcript.setVisible(read_only)
+            self._hardcore_chat.setVisible(read_only)
+            self._hardcore_perspective.setVisible(read_only and bool(state.hardcore_roster))
             self._read_only_notice.setVisible(read_only)
             if read_only:
                 self._conversation_title_label.setText(_("Диалог в хардкоре", "Hardcore conversation"))
                 self._conversation_source_label.hide()
-                self._render_hardcore_transcript(state.hardcore_transcript)
+                self._render_hardcore_perspectives(state)
+                self._render_hardcore_messages(state)
+            elif self._shown_hardcore_rows:
+                self._hardcore_scroll_timer.stop()
+                self._hardcore_chat.clear_messages()
+                self._shown_hardcore_rows = ()
         self.composer_warning_label.setText(state.warning)
         self.composer_bar.setVisible(not state.blocked)
         self.composer_warning.setVisible(state.blocked)
@@ -138,17 +148,89 @@ class ChatPanel(QWidget):
         self.user_entry.setReadOnly(read_only)
         self._render_microphone(state)
 
-    def _render_hardcore_transcript(self, messages) -> None:
-        if messages == self._shown_transcript:
+    def _retranslate_hardcore(self) -> None:
+        if self.read_only:
+            self.render(self._state)
+
+    def _render_hardcore_perspectives(self, state: ChatPanelState) -> None:
+        selector = self._hardcore_perspective
+        roster = state.hardcore_roster
+        if roster != self._shown_hardcore_roster:
+            counts = Counter(template for _, template in roster)
+            display_number: Counter[str] = Counter()
+            items = [("Все Миты", "All Mitas", "")]
+            for owner_id, template in roster:
+                display_number[template] += 1
+                label = f"{template} · {display_number[template]}" if counts[template] > 1 else template
+                items.append((label, label, owner_id))
+            selector.set_items(items, current=state.hardcore_owner)
+            self._shown_hardcore_roster = roster
+        else:
+            selector.set_current_value(state.hardcore_owner)
+
+    def _select_hardcore_perspective(self, _index: int) -> None:
+        self._view_model.dispatch(ChatHardcorePerspectiveSelected(
+            str(self._hardcore_perspective.current_value() or "")
+        ))
+
+    def _render_hardcore_messages(self, state: ChatPanelState) -> None:
+        chat = self._hardcore_chat
+        messages = state.hardcore_transcript
+        presentation = (
+            state.chat_font_size, state.chat_max_bubble_width, state.show_chat_timestamps,
+            str(_("Вы", "You")),
+        )
+        old = self._shown_hardcore_rows
+        restyle = self._hardcore_presentation != presentation
+        if messages == old and not restyle:
             return
-        text = "\n\n".join(f"{speaker} · {time}\n{content}" if time else f"{speaker}\n{content}"
-                            for _, time, speaker, content in messages)
-        bar = self._transcript.verticalScrollBar()
-        follow_end = bar.value() == bar.maximum()
+
+        bar = chat.verticalScrollBar()
+        follow_end = not old or bar.value() >= bar.maximum() - 20
         old_position = bar.value()
-        self._transcript.setPlainText(text)
-        bar.setValue(bar.maximum() if follow_end else old_position)
-        self._shown_transcript = messages
+        # A regular poll appends messages or slides the 200-row window. Keep
+        # surviving widgets (including text selections) in either case.
+        start = 0
+        if not restyle and old and messages:
+            try:
+                offset = old.index(messages[0])
+            except ValueError:
+                offset = len(old)
+            common = len(old) - offset
+            if common and old[offset:] == messages[:common]:
+                chat.remove_first_n_widgets(offset)
+                start = common
+        if not start:
+            chat.clear_messages()
+        for _sequence, when, speaker, content in messages[start:]:
+            is_player = speaker == "Player"
+            bubble = MessageWidget(
+                role="user" if is_player else "assistant",
+                speaker_name=presentation[3] if is_player else speaker,
+                content_text=content,
+                message_time=when,
+                font_size=state.chat_font_size,
+                max_bubble_width=state.chat_max_bubble_width,
+                show_timestamp=state.show_chat_timestamps and bool(when),
+                read_only=True,
+                parent=chat.get_layout_parent(),
+            )
+            chat.add_message_widget(bubble)
+        self._shown_hardcore_rows = messages
+        self._hardcore_presentation = presentation
+        # Layout may change the scrollbar range asynchronously.
+        self._hardcore_scroll_restore = follow_end, old_position
+        self._hardcore_scroll_timer.start(0)
+
+    def _restore_hardcore_scroll(self) -> None:
+        if not self.read_only:
+            return
+        follow_end, old_position = self._hardcore_scroll_restore
+        chat = self._hardcore_chat
+        if follow_end:
+            chat.scroll_to_bottom()
+        else:
+            chat.verticalScrollBar().setValue(old_position)
 
     def _render_microphone(self, state: ChatPanelState) -> None:
         capture = state.capture
@@ -316,7 +398,7 @@ class ChatPanel(QWidget):
                 key == Qt.Key.Key_Insert
                 and modifiers & Qt.KeyboardModifier.ShiftModifier
             )
-            if paste_shortcut and self._stage_clipboard_image():
+            if not self.read_only and paste_shortcut and self._stage_clipboard_image():
                 return True
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not (
                 modifiers & Qt.KeyboardModifier.ShiftModifier
@@ -430,6 +512,14 @@ class ChatPanel(QWidget):
             else:
                 self._sandbox_mode = button
 
+        self._hardcore_perspective = TRQComboBox()
+        self._hardcore_perspective.setObjectName("ChatCharacterCombo")
+        self._hardcore_perspective.setMinimumWidth(120)
+        tr_set(self._hardcore_perspective, "Чью историю показать", "Choose whose history to show", "setToolTip")
+        self._shown_hardcore_roster = None
+        self._hardcore_perspective.currentIndexChanged.connect(self._select_hardcore_perspective)
+        layout.addWidget(self._hardcore_perspective, 0, Qt.AlignmentFlag.AlignVCenter)
+
         history_button = QPushButton()
         self._history_button = history_button
         tr_set(history_button, "История", "History", "setText")
@@ -460,9 +550,13 @@ class ChatPanel(QWidget):
         clear_button.setObjectName("ChatStripGhostButton")
         clear_button.setIcon(qta.icon("fa6s.trash", color="#ffd2ec"))
         clear_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        clear_button.clicked.connect(self._actions.clear_chat)
+        clear_button.clicked.connect(self._clear_sandbox_chat)
         layout.addWidget(clear_button, 0, Qt.AlignmentFlag.AlignVCenter)
         return strip
+
+    def _clear_sandbox_chat(self) -> None:
+        if not self.read_only:
+            self._actions.clear_chat()
 
     def _refresh_history(self) -> None:
         if self.read_only:
@@ -630,12 +724,17 @@ class ChatPanel(QWidget):
         self.scroll_to_bottom_anim = self.chat_window._scroll_btn._opacity_anim
         self.mita_status = MitaStatusWidget(self.chat_window)
 
-        self._transcript = QTextBrowser()
-        self._transcript.setObjectName("ChatHardcoreTranscript")
-        self._transcript.document().setDocumentMargin(12)
-        self._transcript.setOpenLinks(False)
-        self._shown_transcript = None
-        layout.addWidget(self._transcript, 1)
+        # Keep the two timeline projections physically separate: live Sandbox
+        # callbacks stay bound to chat_window and cannot write into Hardcore.
+        self._hardcore_chat = ChatWidget(max_messages=200)
+        self._hardcore_chat.setObjectName("ChatHardcoreConversation")
+        self._shown_hardcore_rows = ()
+        self._hardcore_presentation = None
+        self._hardcore_scroll_restore = True, 0
+        self._hardcore_scroll_timer = QTimer(self)
+        self._hardcore_scroll_timer.setSingleShot(True)
+        self._hardcore_scroll_timer.timeout.connect(self._restore_hardcore_scroll)
+        layout.addWidget(self._hardcore_chat, 1)
         self._read_only_notice = tr_set(QLabel(), "Только просмотр. Писать можно в игре.",
                                         "Read only. Send messages in the game.", "setText")
         self._read_only_notice.setObjectName("ChatStripSourceBadge")

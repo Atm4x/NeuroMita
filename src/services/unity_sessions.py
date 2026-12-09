@@ -397,12 +397,13 @@ class UnitySessions:
         if readiness["critical_pending"] or readiness["memory_state"] != "ready":
             raise StateUnavailable("Hardcore text preview needs healthy exact memory")
 
-    def desktop_hardcore_view(self, *, transcript=False, known_revision=None):
+    def desktop_hardcore_view(self, *, transcript=False, known_revision=None, actor_owner=""):
+        """Read only the selected run and optionally its exact actor-memory owner."""
         with self._lock:
             active = self.runtime.repository.get_branch(self.runtime.selection.branch_id)
             active_hardcore = self.store.hardcore_policy(active.session_id) is not None
             if not (active_hardcore or transcript):
-                return active_hardcore, None, None
+                return active_hardcore, None, None, ()
 
             branch = active if active_hardcore else None
             if branch is None:
@@ -411,23 +412,31 @@ class UnitySessions:
                     branch = next((item for item in self.runtime.repository.list_branches()
                                    if item.session_id == run and item.parent_branch_id is None), None)
             if branch is None:
-                return active_hardcore, None, ()
+                return active_hardcore, None, (), ()
 
-            actors = self.store.actor_memory_view(branch.session_id)
-            revision = (branch.branch_id, branch.head_sequence, tuple(actors))
+            actors = {
+                HardcoreActorMemory(branch.session_id, branch.branch_id, actor, template, epoch).owner_id: template
+                for actor, template, epoch in self.store.actor_memory_view(branch.session_id)
+            }
+            roster = tuple(actors.items())
+            revision = (branch.branch_id, branch.head_sequence, roster, actor_owner)
             if revision == known_revision:
-                return active_hardcore, revision, None
+                return active_hardcore, revision, None, roster
+            if actor_owner and actor_owner not in actors:
+                return active_hardcore, revision, (), roster
+
             timeline = SessionTimeline(self.runtime.repository, branch.branch_id)
-            lines = []
-            for actor, template, epoch in actors:
-                owner = HardcoreActorMemory(branch.session_id, branch.branch_id, actor, template, epoch).owner_id
+            rows = {}
+            owners = (actor_owner,) if actor_owner else tuple(actors)
+            for owner in owners:
                 for item in timeline.messages(owner, through=branch.head_sequence):
                     speaker = item.get("speaker")
                     if speaker not in ("Player", owner) or not item.get("content"):
                         continue
-                    lines.append((item["timeline_sequence"], item.get("time", ""),
-                                  template if speaker == owner else "Player", str(item["content"])))
-            return active_hardcore, revision, tuple(sorted(lines)[-200:])
+                    sequence = item["timeline_sequence"]
+                    rows[sequence] = (sequence, item.get("time", ""),
+                                      actors[owner] if speaker == owner else "Player", str(item["content"]))
+            return active_hardcore, revision, tuple(sorted(rows.values())[-200:]), roster
 
     def hardcore_readiness(self):
         branch = self.runtime.repository.get_branch(self.runtime.selection.branch_id)
