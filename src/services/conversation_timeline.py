@@ -13,7 +13,6 @@ from domain.timeline.projections import KnownEvent, message_projection
 from domain.timeline.time import display_timestamp, message_timestamp
 from .dialogue_roster_context import historical_dialogue_observation
 from .timeline_runtime import SessionTimelineRuntime
-from .timeline_history_queries import TimelineHistoryQueries
 from .timeline_assets import TimelineContent
 from domain.timeline.assets import TimelineAssetStore
 
@@ -46,7 +45,7 @@ class ConversationTimeline:
 
     def __init__(self, runtime: SessionTimelineRuntime, assets: TimelineAssetStore | None = None):
         self.runtime = runtime
-        self.history_queries = TimelineHistoryQueries(runtime.repository)
+        self.history_queries = runtime.history_queries
         self.content = TimelineContent(assets)
 
     def find_message(self, message_id: str) -> TimelineEvent:
