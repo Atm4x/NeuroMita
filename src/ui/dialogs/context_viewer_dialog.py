@@ -220,8 +220,13 @@ class ContextViewerDialog(QDialog):
       - response: str  (если есть — из finetune JSONL)
     """
 
-    def __init__(self, data: Dict[str, Any], parent=None, initial_tab: str = "request"):
+    def __init__(self, data: Dict[str, Any], parent=None, initial_tab: str = "request", *,
+                 response_only: bool = False):
         super().__init__(parent)
+        self._response_only = response_only
+        if response_only:
+            fields = {"character_name", "response", "response_timestamp", "player_message", "game_intents"}
+            data = {key: value for key, value in data.items() if key in fields}
         self._data = data
         self._messages: List[Dict] = data.get("messages") or []
         self._initial_tab = str(initial_tab or "request").lower()
@@ -242,7 +247,7 @@ class ContextViewerDialog(QDialog):
         # чтобы проценты/оценки были из любого источника. Точный итог запроса
         # берём из фактического usage ответа, а тут — оценка.
         self._token_usage: Dict[str, Any] = data.get("token_usage") or {}
-        if not self._token_usage.get("available"):
+        if not response_only and not self._token_usage.get("available"):
             self._token_usage = self._compute_local_token_usage(self._messages)
         self._est_by_index: Dict[int, Dict[str, int]] = {}
         for entry in self._token_usage.get("per_message", []) or []:
@@ -261,9 +266,12 @@ class ContextViewerDialog(QDialog):
         # умолчанию разворачиваем её по строкам для читаемости.
         self._format_response = True
 
-        self.setWindowTitle(_("Просмотр контекста запроса и ответа", "Request / Response Context Viewer"))
-        self.setMinimumSize(900, 600)
-        self.resize(1150, 720)
+        self.setWindowTitle(
+            _("Сведения об ответе", "Response details") if response_only
+            else _("Просмотр контекста запроса и ответа", "Request / Response Context Viewer")
+        )
+        self.setMinimumSize(*(500, 300) if response_only else (900, 600))
+        self.resize(*(700, 450) if response_only else (1150, 720))
         self.setModal(True)
         # Разрешаем разворачивать окно на весь экран (кнопка максимизации в
         # рамке окна + собственная кнопка «На весь экран» в панели снизу).
@@ -276,6 +284,10 @@ class ContextViewerDialog(QDialog):
 
         self._items: list[tuple[QTreeWidgetItem, str, Any]] = []
         self._build_ui()
+        if response_only:
+            self._format_response = False
+            self._render_response_tab()
+            return
         self._populate_tree()
 
         # Ctrl+F → фокус на поиск
@@ -296,10 +308,13 @@ class ContextViewerDialog(QDialog):
 
         root.addWidget(self._build_header())
 
-        self._tabs = QTabWidget()
-        self._tabs.addTab(self._build_request_tab(), _("Запрос", "Request"))
-        self._tabs.addTab(self._build_response_tab(), _("Ответ", "Response"))
-        root.addWidget(self._tabs, stretch=1)
+        if self._response_only:
+            root.addWidget(self._build_response_tab(), stretch=1)
+        else:
+            self._tabs = QTabWidget()
+            self._tabs.addTab(self._build_request_tab(), _("Запрос", "Request"))
+            self._tabs.addTab(self._build_response_tab(), _("Ответ", "Response"))
+            root.addWidget(self._tabs, stretch=1)
 
         # Кнопки внизу
         btn_row = QHBoxLayout()
@@ -313,23 +328,29 @@ class ContextViewerDialog(QDialog):
 
         btn_row.addStretch()
 
-        copy_json_btn = QPushButton(_("Копировать JSON", "Copy JSON"))
+        copy_json_btn = QPushButton(
+            _("Копировать сведения", "Copy details") if self._response_only else _("Копировать JSON", "Copy JSON")
+        )
         copy_json_btn.setObjectName("SecondaryBtn")
-        copy_json_btn.setToolTip(_("Скопировать весь контекст в буфер обмена", "Copy full context to clipboard"))
+        copy_json_btn.setToolTip(
+            _("Скопировать сохранённые сведения", "Copy saved details") if self._response_only
+            else _("Скопировать весь контекст в буфер обмена", "Copy full context to clipboard")
+        )
         copy_json_btn.clicked.connect(self._copy_json)
         btn_row.addWidget(copy_json_btn)
 
-        copy_msgs_btn = QPushButton(_("Копировать сообщения", "Copy messages"))
-        copy_msgs_btn.setObjectName("SecondaryBtn")
-        copy_msgs_btn.setToolTip(_("Скопировать только список messages", "Copy messages list only"))
-        copy_msgs_btn.clicked.connect(self._copy_messages)
-        btn_row.addWidget(copy_msgs_btn)
+        if not self._response_only:
+            copy_msgs_btn = QPushButton(_("Копировать сообщения", "Copy messages"))
+            copy_msgs_btn.setObjectName("SecondaryBtn")
+            copy_msgs_btn.setToolTip(_("Скопировать только список messages", "Copy messages list only"))
+            copy_msgs_btn.clicked.connect(self._copy_messages)
+            btn_row.addWidget(copy_msgs_btn)
 
-        copy_resp_btn = QPushButton(_("Копировать ответ", "Copy response"))
-        copy_resp_btn.setObjectName("SecondaryBtn")
-        copy_resp_btn.setToolTip(_("Скопировать ответ модели и usage", "Copy model response and usage"))
-        copy_resp_btn.clicked.connect(self._copy_response)
-        btn_row.addWidget(copy_resp_btn)
+            copy_resp_btn = QPushButton(_("Копировать ответ", "Copy response"))
+            copy_resp_btn.setObjectName("SecondaryBtn")
+            copy_resp_btn.setToolTip(_("Скопировать ответ модели и usage", "Copy model response and usage"))
+            copy_resp_btn.clicked.connect(self._copy_response)
+            btn_row.addWidget(copy_resp_btn)
 
         close_btn = QPushButton(_("Закрыть", "Close"))
         close_btn.clicked.connect(self.accept)
@@ -379,17 +400,18 @@ class ContextViewerDialog(QDialog):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
 
-        toolbar = QHBoxLayout()
-        toolbar.setContentsMargins(0, 0, 0, 0)
-        self._format_response_cb = QCheckBox(_("Форматировать ответ", "Format response"))
-        self._format_response_cb.setChecked(self._format_response)
-        self._format_response_cb.setToolTip(
-            _("Развернуть JSON-ответ по строкам", "Pretty-print the JSON response across lines")
-        )
-        self._format_response_cb.stateChanged.connect(self._on_format_response_toggled)
-        toolbar.addWidget(self._format_response_cb)
-        toolbar.addStretch()
-        layout.addLayout(toolbar)
+        if not self._response_only:
+            toolbar = QHBoxLayout()
+            toolbar.setContentsMargins(0, 0, 0, 0)
+            self._format_response_cb = QCheckBox(_("Форматировать ответ", "Format response"))
+            self._format_response_cb.setChecked(self._format_response)
+            self._format_response_cb.setToolTip(
+                _("Развернуть JSON-ответ по строкам", "Pretty-print the JSON response across lines")
+            )
+            self._format_response_cb.stateChanged.connect(self._on_format_response_toggled)
+            toolbar.addWidget(self._format_response_cb)
+            toolbar.addStretch()
+            layout.addLayout(toolbar)
 
         self._response_viewer = QTextBrowser()
         self._response_viewer.setOpenLinks(False)
@@ -438,6 +460,10 @@ class ContextViewerDialog(QDialog):
             sep.setStyleSheet("background: #3A3A4A; border: none; width: 1px;")
             lay.addWidget(sep)
 
+        if self._response_only:
+            lay.addWidget(kv(_("Время", "Time"), self._esc(str(self._data.get("response_timestamp") or ""))))
+            lay.addStretch()
+            return frame
         lay.addWidget(kv(_("Модель", "Model"), str(self._data.get("model") or "")))
         provider_display = str(self._data.get("provider_display_name") or self._data.get("provider_name") or "")
         lay.addWidget(kv(_("Провайдер", "Provider"), provider_display))
@@ -1071,6 +1097,19 @@ class ContextViewerDialog(QDialog):
         response_ts = str(self._data.get("response_timestamp") or "")
 
         sections: list[str] = []
+        if self._response_only:
+            notice = _("Полный контекст, отправленный модели, не сохранён.",
+                       "The full context sent to the model was not saved.")
+            sections.append(f"<p style='color:{_MUTED}'>{self._esc(notice)}</p>")
+            player_message = self._data.get("player_message")
+            if player_message:
+                label = _("Связанная реплика игрока", "Linked player message")
+                sections.append(f"<p><b>{label}</b></p><div>{self._colorize(str(player_message))}</div>")
+            game_intents = self._data.get("game_intents")
+            if game_intents:
+                label = _("Игровые намерения в ответе", "Game intents in the reply")
+                body = self._colorize("\n".join(game_intents))
+                sections.append(f"<p><b>{label}</b></p><div>{body}</div>")
         meta_rows = []
         if response_model:
             meta_rows.append(
@@ -1087,7 +1126,7 @@ class ContextViewerDialog(QDialog):
                 f"<tr><td style='color:{_MUTED};padding-right:16px'><b>{_('Finish reason', 'Finish reason')}</b></td>"
                 f"<td style='color:{_TEXT}'>{self._colorize(finish_reason)}</td></tr>"
             )
-        if response_ts:
+        if response_ts and not self._response_only:
             meta_rows.append(
                 f"<tr><td style='color:{_MUTED};padding-right:16px'><b>{_('Response time', 'Response time')}</b></td>"
                 f"<td style='color:{_TEXT}'>{self._colorize(response_ts[:19].replace('T', ' '))}</td></tr>"
@@ -1110,10 +1149,12 @@ class ContextViewerDialog(QDialog):
             )
 
         if response_text:
-            stat_line = self._response_stat_line(response_text, usage)
+            stat_line = "" if self._response_only else self._response_stat_line(response_text, usage)
+            label = (_("Сохранённый ответ", "Saved reply") if self._response_only
+                     else _("Model response", "Model response"))
             sections.append(
                 f"<hr style='border-color:{_BORDER}'>"
-                f"<p><b style='color:{_ROLE_COLORS['assistant']}'>{_('Model response', 'Model response')}</b>"
+                f"<p><b style='color:{_ROLE_COLORS['assistant']}'>{label}</b>"
                 f"{('<br>' + stat_line) if stat_line else ''}</p>"
                 f"<div style='color:{_TEXT};font-family:Consolas,monospace'>{self._colorize(self._maybe_format_json(response_text))}</div>"
             )

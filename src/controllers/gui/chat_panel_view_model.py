@@ -10,6 +10,7 @@ from controllers.gui.intent_view_model import IntentViewModel
 from core.events import Events, get_event_bus
 from core.services import services, use
 from managers.prompt_catalogue_manager import list_prompt_sets
+from domain.hardcore_chat import HardcoreReplyRef
 from services.contracts import (
     ApiPresetService,
     CaptureService,
@@ -22,6 +23,8 @@ from services.contracts import (
 from services.unity_sessions import UnitySessions
 from ui.widgets.chat_panel_presentation import (
     ChatHardcorePerspectiveSelected,
+    ChatHardcoreReplyContextLoaded,
+    ChatHardcoreReplyContextRequested,
     ChatModeSelected,
     ChatRefreshHardcore,
     ChatCaptureScreenRequested,
@@ -114,6 +117,9 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         if isinstance(intent, ChatRefreshHardcore):
             self._refresh_hardcore_view()
             return
+        if isinstance(intent, ChatHardcoreReplyContextRequested):
+            self._open_hardcore_reply_context(intent.ref)
+            return
         if self.state.read_only:
             return
         if isinstance(intent, ChatMicrophoneToggled):
@@ -189,6 +195,28 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
                 self._refresh_hardcore_view()
 
         self.run_coalesced("desktop-hardcore-view", worker, applied)
+
+    def _open_hardcore_reply_context(self, ref: HardcoreReplyRef) -> None:
+        selected, owner = self.state.hardcore_selected, self.state.hardcore_owner
+
+        def still_visible():
+            return (self.state.read_only and self.state.hardcore_selected == selected
+                    and self.state.hardcore_owner == owner
+                    and any(row.reply == ref for row in self.state.hardcore_transcript))
+
+        if not still_visible():
+            return
+
+        def worker():
+            sessions = services().get_optional(UnitySessions)
+            if sessions is not None:
+                return sessions.desktop_hardcore_reply_details(ref, transcript=selected, actor_owner=owner)
+
+        def applied(data):
+            if still_visible():
+                self.emit_effect(ChatHardcoreReplyContextLoaded(data))
+
+        self.run_latest("hardcore-reply-context", worker, applied, lambda _error: applied(None))
 
     def refresh(self) -> None:
         def worker() -> tuple[str, tuple[str, str] | None, bool, int]:

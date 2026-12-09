@@ -29,6 +29,8 @@ from ui.widgets.chat_panel_presentation import (
     ChatCaptureScreenRequested,
     ChatClearStagedRequested,
     ChatHardcorePerspectiveSelected,
+    ChatHardcoreReplyContextLoaded,
+    ChatHardcoreReplyContextRequested,
     ChatImagesStaged,
     ChatInputChanged,
     ChatMicrophoneToggled,
@@ -202,7 +204,7 @@ class ChatPanel(QWidget):
                 start = common
         if not start:
             chat.clear_messages()
-        for _sequence, when, speaker, content in messages[start:]:
+        for _sequence, when, speaker, content, reply in messages[start:]:
             is_player = speaker == "Player"
             bubble = MessageWidget(
                 role="user" if is_player else "assistant",
@@ -213,6 +215,9 @@ class ChatPanel(QWidget):
                 max_bubble_width=state.chat_max_bubble_width,
                 show_timestamp=state.show_chat_timestamps and bool(when),
                 read_only=True,
+                read_only_response_context=(
+                    lambda _checked=False, ref=reply: self._view_model.dispatch(ChatHardcoreReplyContextRequested(ref))
+                ) if reply is not None else None,
                 parent=chat.get_layout_parent(),
             )
             chat.add_message_widget(bubble)
@@ -323,6 +328,18 @@ class ChatPanel(QWidget):
             self._actions.send_message()
 
     def _handle_effect(self, effect) -> None:
+        if isinstance(effect, ChatHardcoreReplyContextLoaded):
+            if effect.data is None:
+                QMessageBox.information(
+                    self, _("Контекст ответа недоступен", "Response context unavailable"),
+                    _("Для этого сообщения нет доступных сведений о контексте.",
+                      "No context details are available for this message."),
+                )
+                return
+            from ui.dialogs.context_viewer_dialog import ContextViewerDialog
+
+            ContextViewerDialog(effect.data, parent=self, response_only=True).exec()
+            return
         if isinstance(effect, ChatImagesStaged):
             for image in effect.images:
                 payload = bytes(image)
