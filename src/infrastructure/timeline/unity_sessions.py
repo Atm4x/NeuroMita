@@ -238,6 +238,18 @@ class SQLiteUnitySessions:
                 "SELECT document FROM timeline_unity_checkpoints WHERE branch_id=? ORDER BY sequence DESC",
                 (branch_id,))]
 
+    def conversation_trigger_key(self, branch_id, event_id):
+        """Provenance of private reaction prompts, not arbitrary Unity events."""
+        with closing(self._factory()) as conn:
+            row = conn.execute(
+                """SELECT op.idempotency_key FROM timeline_operations AS op
+                   WHERE op.branch_id=? AND op.idempotency_key GLOB 'trigger:*'
+                     AND json_array_length(op.event_ids)=1
+                     AND json_extract(op.event_ids, '$[0]')=?""",
+                (branch_id, event_id),
+            ).fetchone()
+        return row[0] if row is not None else None
+
     def names(self):
         with closing(self._factory()) as conn:
             return dict(conn.execute("SELECT identity, name FROM timeline_unity_names"))

@@ -505,6 +505,37 @@ class UnitySessionTests(unittest.TestCase):
             self.call("reconnect", operation_id="unproven-actor", expected_branch_id=branch,
                       kind="resume", snapshot=snapshot)
 
+    def test_reconnect_keeps_exact_private_react_prompt_but_rejects_world_events(self):
+        self.prepare_hardcore("iron-start")
+        run = self.finish("iron-start")
+        session, branch = run["target_session_id"], run["target_branch_id"]
+        snapshot = self.store.checkpoints(branch)[0]["snapshot"]
+        actor = self.service.bind_actor_memory(session, branch, "exact_a", "Kind")
+        timeline = self.runtime.timeline
+        payload = {"name": "react", "description": "Private conversation trigger"}
+        prompt = timeline.publish(EventKind.UNITY_EVENT, payload,
+                                  observers=(actor.owner_id,), key="trigger:reaction")
+        self.restart()
+        self.call("reconnect", operation_id="resume-exact-react", expected_branch_id=branch,
+                  kind="resume", snapshot=snapshot)
+        self.finish("resume-exact-react")
+        self.assertEqual(self.runtime.timeline.event(prompt.event_id), prompt)
+
+        timeline = self.runtime.timeline
+        actual_world = timeline.publish(EventKind.UNITY_EVENT, payload,
+                                         observers=(actor.owner_id,), key="world:event:0")
+        self.assertFalse(self.service._is_exact_actor_overlay(timeline, actual_world))
+        unbound = "hc_actor_" + "a" * 64 + "_0"
+        wrong_actor = timeline.publish(EventKind.UNITY_EVENT, payload,
+                                        observers=(unbound,), key="trigger:unbound")
+        self.assertFalse(self.service._is_exact_actor_overlay(timeline, wrong_actor))
+        invalid = timeline.publish(EventKind.UNITY_EVENT, dict(payload, data={"world": True}),
+                                   observers=(actor.owner_id,), key="trigger:wrong-shape")
+        self.assertFalse(self.service._is_exact_actor_overlay(timeline, invalid))
+        with self.assertRaises(InvalidTimelineOperation):
+            self.call("reconnect", operation_id="must-not-ignore-world", expected_branch_id=branch,
+                      kind="resume", snapshot=snapshot)
+
     def test_read_only_desktop_perspective_filters_exact_actor_even_for_same_character(self):
         self.prepare_hardcore("iron-start")
         run = self.finish("iron-start")

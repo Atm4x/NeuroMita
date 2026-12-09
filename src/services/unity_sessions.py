@@ -97,7 +97,7 @@ class UnitySessions:
         if event.kind is EventKind.CONTEXT_RESET:
             return self._is_exact_actor_reset_overlay(timeline, event)
         if event.kind not in (EventKind.PLAYER_MESSAGE, EventKind.CHARACTER_MESSAGE,
-                              EventKind.CHARACTER_OBSERVATION) or len(event.observers) != 1:
+                              EventKind.CHARACTER_OBSERVATION, EventKind.UNITY_EVENT) or len(event.observers) != 1:
             return False
         session = timeline.branch.session_id
         if not self.store.hardcore_policy(session):
@@ -106,9 +106,20 @@ class UnitySessions:
         owner = re.fullmatch(r"hc_actor_[0-9a-f]{64}_(0|[1-9][0-9]{0,9})", recipient)
         if owner is None:
             return False
-        actor_id = "Player" if event.kind is EventKind.PLAYER_MESSAGE else recipient
-        if event.actor_id != actor_id:
-            return False
+        if event.kind is EventKind.UNITY_EVENT:
+            # begin_turn stores a private model reaction prompt as a UnityEvent.
+            # Only that append receipt permits retaining it across world reloads.
+            payload = event.payload.to_dict()
+            if (event.actor_id is not None or event.links or set(payload) != {"name", "description"}
+                    or payload["name"] != "react" or not isinstance(payload["description"], str)):
+                return False
+            key = self.store.conversation_trigger_key(timeline.branch_id, event.event_id)
+            if not key or timeline.event_id(key) != event.event_id:
+                return False
+        else:
+            actor_id = "Player" if event.kind is EventKind.PLAYER_MESSAGE else recipient
+            if event.actor_id != actor_id:
+                return False
         epoch = int(owner.group(1))
         # Actor-owned conversation lives outside the regular checkpoint participants.
         # Keep these events on the branch while restoring the last joint world.
