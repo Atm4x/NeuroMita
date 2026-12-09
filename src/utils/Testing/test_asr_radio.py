@@ -13,6 +13,7 @@ from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QVBoxLayout
 
 from core.events import Event, Events
+from domain.hardcore_chat import HardcoreReplyRef, HardcoreTranscriptRow
 from handlers.asr_audio_capture import AudioCaptureConfig, AudioCaptureService, AudioSegmenter
 from handlers.asr_input_gate import ASRInputGate, normalize_input_mode
 from services.contracts import ASRCaptureState
@@ -350,7 +351,8 @@ def test_hardcore_chat_can_read_and_refresh_but_cannot_send_or_clear(app):
     from PyQt6.QtTest import QTest
 
     from ui.chat.message_widget import MessageWidget
-    from ui.widgets.chat_panel_presentation import ChatHardcorePerspectiveSelected, ChatModeSelected, ChatRefreshHardcore
+    from ui.widgets.chat_panel_presentation import (ChatHardcorePerspectiveSelected, ChatHardcoreReplyContextRequested,
+                                                    ChatModeSelected, ChatRefreshHardcore)
 
     vm = ComposerViewModel()
     actions = ChatPanelActions(*(Mock() for _ in range(7)))
@@ -358,11 +360,12 @@ def test_hardcore_chat_can_read_and_refresh_but_cannot_send_or_clear(app):
     panel.show()
     panel._hardcore_mode.click()
     assert vm.dispatch.call_args.args[0] == ChatModeSelected(True)
+    reply = HardcoreReplyRef("session", "branch", "owner", "event")
     panel.render(replace(vm.state, hardcore_selected=True, can_send=True, active_generation_count=1,
                          hardcore_roster=(("exact-a", "Kind"), ("exact-b", "Kind")),
-                         hardcore_transcript=((1, "12:00", "Player", "Hello from the game"),
-                                              (2, "12:01", "Kind", "I heard you."),
-                                              (3, "12:01", "Crazy", "I heard you, too."))))
+                         hardcore_transcript=(HardcoreTranscriptRow(1, "12:00", "Player", "Hello from the game"),
+                                              HardcoreTranscriptRow(2, "12:01", "Kind", "I heard you.", reply),
+                                              HardcoreTranscriptRow(3, "12:01", "Crazy", "I heard you, too."))))
     app.processEvents()
     assert panel._hardcore_chat.isVisible() and panel.chat_window.isHidden()
     bubbles = panel._hardcore_chat._messages
@@ -375,8 +378,14 @@ def test_hardcore_chat_can_read_and_refresh_but_cannot_send_or_clear(app):
         bubble.set_error("not-retriable")
         assert bubble._body._text_label.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse
         assert bubble._error_btn.isHidden()
-        assert len(bubble._build_context_menu().actions()) == 1
-        assert bubble._build_context_menu().actions()[0].text() in ("Copy all", "Копировать всё")
+        actions_shown = [action for action in bubble._build_context_menu().actions() if not action.isSeparator()]
+        assert actions_shown[-1].text() in ("Copy all", "Копировать всё")
+        if bubble is bubbles[1]:
+            assert len(actions_shown) == 2 and actions_shown[0].text() in ("Response context", "Контекст ответа")
+            actions_shown[0].trigger()
+            assert vm.dispatch.call_args.args[0] == ChatHardcoreReplyContextRequested(reply)
+        else:
+            assert len(actions_shown) == 1
     assert panel._hardcore_perspective.itemText(1) != panel._hardcore_perspective.itemText(2)
     assert panel._hardcore_perspective.itemData(2) == "exact-b"
     panel._hardcore_perspective.setCurrentIndex(2)
@@ -409,14 +418,14 @@ def test_hardcore_poll_reuses_bubbles_but_never_leaves_removed_messages(app):
     panel.show()
     sandbox_row = MessageWidget(content_text="Only in Sandbox")
     panel.chat_window.add_message_widget(sandbox_row)
-    rows = ((1, "12:00", "Kind", "First"), (2, "12:01", "Crazy", "Second"))
+    rows = (HardcoreTranscriptRow(1, "12:00", "Kind", "First"), HardcoreTranscriptRow(2, "12:01", "Crazy", "Second"))
     state = replace(vm.state, hardcore_selected=True, hardcore_transcript=rows)
     panel.render(state)
     first, second = panel._hardcore_chat._messages
 
-    panel.render(replace(state, hardcore_transcript=rows + ((3, "12:02", "Player", "Third"),)))
+    panel.render(replace(state, hardcore_transcript=rows + (HardcoreTranscriptRow(3, "12:02", "Player", "Third"),)))
     assert panel._hardcore_chat._messages[:2] == [first, second]
-    panel.render(replace(state, hardcore_transcript=rows[1:] + ((3, "12:02", "Player", "Third"),)))
+    panel.render(replace(state, hardcore_transcript=rows[1:] + (HardcoreTranscriptRow(3, "12:02", "Player", "Third"),)))
     assert panel._hardcore_chat._messages[0] is second
     assert first.isHidden()
 
@@ -427,3 +436,20 @@ def test_hardcore_poll_reuses_bubbles_but_never_leaves_removed_messages(app):
     assert panel._hardcore_chat.message_count() == 0
     assert panel.chat_window._messages == [sandbox_row]
     panel.close()
+
+
+def test_hardcore_response_only_dialog_has_no_prompt_or_raw_dump(app):
+    from ui.dialogs.context_viewer_dialog import ContextViewerDialog
+
+    dialog = ContextViewerDialog({
+        "character_name": "Kind", "response": "Saved reply", "player_message": "Linked player message",
+        "game_intents": ("actor.reload",), "response_raw": "SECRET RAW",
+        "messages": [{"role": "system", "content": "SECRET PROMPT"}],
+    }, response_only=True)
+    assert not hasattr(dialog, "_tabs") and not hasattr(dialog, "_format_response_cb")
+    text = dialog._response_viewer.toPlainText()
+    assert "Saved reply" in text
+    assert "Linked player message" in text
+    assert "actor.reload" in text
+    assert "SECRET" not in text and "SECRET" not in str(dialog._data)
+    dialog.close()

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from collections.abc import Callable
 from typing import Any
 
+from domain.hardcore_chat import HardcoreReplyRef, HardcoreTranscriptRow
 from ui.mvvm import UiEffect, UiIntent
 from services.contracts import ASRCaptureState, DialogueRuntimeSnapshot
 
@@ -25,7 +26,7 @@ class ChatPanelState:
     capture_owned: bool = False
     hardcore_selected: bool = False
     hardcore_active: bool = False
-    hardcore_transcript: tuple[tuple[int, str, str, str], ...] = ()
+    hardcore_transcript: tuple[HardcoreTranscriptRow, ...] = ()
     hardcore_roster: tuple[tuple[str, str], ...] = ()
     hardcore_owner: str = ""
     chat_font_size: int = 12
@@ -69,6 +70,16 @@ class ChatModeSelected(UiIntent):
 @dataclass(frozen=True, slots=True)
 class ChatHardcorePerspectiveSelected(UiIntent):
     owner_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ChatHardcoreReplyContextRequested(UiIntent):
+    ref: HardcoreReplyRef
+
+
+@dataclass(frozen=True, slots=True)
+class ChatHardcoreReplyContextLoaded(UiEffect):
+    data: dict[str, Any] | None
 
 
 @dataclass(frozen=True, slots=True)

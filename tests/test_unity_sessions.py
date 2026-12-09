@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 import sqlite3
@@ -10,7 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from core.state_barrier import StateUnavailable
-from domain.timeline import EventKind, JsonDocument, TimelineConflict, InvalidTimelineOperation
+from domain.timeline import CausalLink, CausalRelation, EventKind, JsonDocument, TimelineConflict, InvalidTimelineOperation
 from services.session_timeline import SessionTimeline
 from infrastructure.timeline.sqlite import SQLiteTimelineRepository
 from infrastructure.timeline.restoration import SQLiteRestorationJournal
@@ -493,7 +494,7 @@ class UnitySessionTests(unittest.TestCase):
 
         active, revision, transcript, roster = self.service.desktop_hardcore_view()
         self.assertTrue(active)
-        self.assertEqual(transcript[0][2:], ("Kind", "Persisted reply"))
+        self.assertEqual((transcript[0].speaker, transcript[0].content), ("Kind", "Persisted reply"))
         self.assertEqual(roster, ((actor.owner_id, "Kind"),))
         self.assertEqual(self.service.desktop_hardcore_view(known_revision=revision), (True, revision, None, roster))
 
@@ -518,14 +519,75 @@ class UnitySessionTests(unittest.TestCase):
 
         active, rev, lines, roster = self.service.desktop_hardcore_view(actor_owner=a.owner_id)
         self.assertTrue(active)
-        self.assertEqual([x[-1] for x in lines], ["Only A", "Shared player line"])
+        self.assertEqual([x.content for x in lines], ["Only A", "Shared player line"])
         self.assertEqual(roster, ((a.owner_id, "Kind"), (b.owner_id, "Kind")))
-        self.assertEqual([x[-1] for x in self.service.desktop_hardcore_view(
+        self.assertEqual([x.content for x in self.service.desktop_hardcore_view(
             known_revision=rev, actor_owner=b.owner_id,
         )[2]], ["Only B", "Shared player line"])
         self.assertEqual(self.service.desktop_hardcore_view(actor_owner="unknown-exact-owner")[2], ())
-        self.assertEqual([x[-1] for x in self.service.desktop_hardcore_view()[2]],
+        self.assertEqual([x.content for x in self.service.desktop_hardcore_view()[2]],
                          ["Only A", "Only B", "Shared player line"])
+
+    def test_desktop_reply_details_use_only_the_exact_saved_turn(self):
+        self.prepare_hardcore("iron-start")
+        run = self.finish("iron-start")
+        session, branch = run["target_session_id"], run["target_branch_id"]
+        a = self.service.bind_actor_memory(session, branch, "exact_a", "Kind")
+        b = self.service.bind_actor_memory(session, branch, "exact_b", "Kind")
+        timeline = self.runtime.timeline
+        player = timeline.publish(
+            EventKind.PLAYER_MESSAGE, {"content": [{"type": "meta", "text": "PRIVATE"},
+                                                    {"type": "text", "text": "Exact player line"}]},
+            actor_id="Player", observers=(a.owner_id,), key="exact-input",
+        )
+        reaction = timeline.publish(
+            EventKind.UNITY_EVENT, {"description": "PRIVATE raw preview"},
+            observers=(a.owner_id,), key="exact-react",
+        )
+        def add_reply(actor, key, trigger=None, relation=CausalRelation.REPLY_TO, structured=None):
+            content = f"Reply {key}"
+            message = {"context_world": {"branch_id": branch, "through": timeline.branch.head_sequence},
+                       "thinking": "PRIVATE reasoning", "context_snapshot_id": "PRIVATE dump"}
+            if structured is not None:
+                message["structured_data"] = structured
+            return timeline.publish(
+                EventKind.CHARACTER_MESSAGE, {"content": content, "message": message},
+                actor_id=actor.owner_id, observers=(actor.owner_id,),
+                links=(CausalLink(relation, trigger.event_id),) if trigger else (),
+                key=key,
+            )
+        a_reply = add_reply(a, "one", player)
+        b_reply = add_reply(b, "two")
+        reacted = add_reply(a, "reacted", reaction, CausalRelation.REACT_TO, {
+            "_raw_json": "PRIVATE raw structured", "segments": [{"intents": [
+                {"type": "actor.reload", "payload": {"hidden": "PRIVATE arguments"}}
+            ]}],
+        })
+        lines = self.service.desktop_hardcore_view()[2]
+        refs = {row.reply.event_id: row.reply for row in lines if row.reply}
+        self.assertIsNone(next(row for row in lines if row.speaker == "Player").reply)
+        a_ref = refs[a_reply.event_id]
+        b_ref = refs[b_reply.event_id]
+        result = self.service.desktop_hardcore_reply_details(a_ref)
+        self.assertEqual(result["response"], "Reply one")
+        self.assertEqual(result["player_message"], "Exact player line")
+        self.assertNotIn("PRIVATE", str(result))
+        self.assertIsNone(self.service.desktop_hardcore_reply_details(b_ref))
+        reaction_result = self.service.desktop_hardcore_reply_details(refs[reacted.event_id])
+        self.assertEqual(reaction_result["player_message"], "")
+        self.assertEqual(reaction_result["game_intents"], ("actor.reload",))
+        self.assertNotIn("PRIVATE", str(reaction_result))
+        self.assertIsNone(self.service.desktop_hardcore_reply_details(replace(a_ref, event_id=b_ref.event_id)))
+        self.assertIsNone(self.service.desktop_hardcore_reply_details(replace(a_ref, owner_id=b.owner_id)))
+        self.assertIsNone(self.service.desktop_hardcore_reply_details(replace(a_ref, session_id="different")))
+        self.assertIsNone(self.service.desktop_hardcore_reply_details(replace(a_ref, branch_id="different")))
+        self.assertIsNone(self.service.desktop_hardcore_reply_details(a_ref, actor_owner=b.owner_id))
+        timeline.publish(EventKind.MESSAGE_HIDDEN, {"event_ids": [player.event_id]},
+                         observers=(a.owner_id,), key="hide-exact-input")
+        self.assertIsNone(self.service.desktop_hardcore_reply_details(a_ref))
+        self.assertIsNotNone(self.service.desktop_hardcore_reply_details(refs[reacted.event_id]))
+        self.service.reset_actor_memory(session, branch, "exact_a", "replace-a", "Kind")
+        self.assertIsNone(self.service.desktop_hardcore_reply_details(refs[reacted.event_id]))
 
     def test_direct_preview_only_reports_exact_text_and_admits_without_provider_evidence(self):
         normal = self.call("hardcore_readiness")

@@ -421,9 +421,10 @@ class MessageWidget(QWidget):
     def __init__(self, role="assistant", speaker_name="", content_text="", show_avatar=True, font_size=12,
                  message_time="", show_timestamp=True, max_bubble_width=600, sample_id=None, message_id=None,
                  context_snapshot_id=None, show_rating_controls=False, rating_callback=None, parent=None,
-                 show_tail=True, *, read_only=False):
+                 show_tail=True, *, read_only=False, read_only_response_context=None):
         super().__init__(parent)
         self._read_only = bool(read_only)
+        self._read_only_response_context = read_only_response_context
         self._role = role
         self._speaker_name = speaker_name
         self._font_size = font_size
@@ -715,6 +716,11 @@ class MessageWidget(QWidget):
                 regen_from_action = QAction(_("Регенерировать отсюда", "Regenerate from here"), self)
                 regen_from_action.triggered.connect(lambda: self.regenerate_from_requested.emit(self._message_id))
                 menu.addAction(regen_from_action)
+
+        if self._read_only and self._role == "assistant" and self._read_only_response_context is not None:
+            action = menu.addAction(_("Контекст ответа", "Response context"))
+            action.triggered.connect(self._read_only_response_context)
+            menu.addSeparator()
 
         selected = self._body._text_label.selectedText() if hasattr(self, '_body') else ""
         if selected:
