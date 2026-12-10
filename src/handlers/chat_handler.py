@@ -1,6 +1,6 @@
+from core.app_paths import request_context_snapshot_path
 from core.error_utils import format_exception
 # src/handlers/chat_handler.py
-import re
 import threading
 import uuid
 from typing import List, Dict, Any, Optional
@@ -51,19 +51,18 @@ def _debug_dumps_enabled(settings: Any) -> bool:
 from utils.context_token_stats import compute_token_usage as _compute_token_usage
 
 
-_CONTEXT_SNAPSHOT_ID_RE = re.compile(r"^ctx_[0-9a-f]{32}$", re.IGNORECASE)
-
-
-def _context_snapshot_paths(context_snapshot_id: str = "") -> list[str]:
-    """Return the global fallback plus an immutable per-request snapshot path."""
+def _context_snapshot_paths(context_snapshot_id: str = "", *, hardcore: bool = False) -> list:
+    """Resolve the request snapshot and, for Sandbox, the latest-request fallback."""
     import os
+    snapshot = request_context_snapshot_path(context_snapshot_id, hardcore=hardcore)
+    if hardcore:
+        return [snapshot] if snapshot is not None else []
 
     base = os.environ.get("NEUROMITA_BASE_DIR", "")
     saved = os.path.join(base, "SavedMessages") if base else "SavedMessages"
     paths = [os.path.join(saved, "last_request_context.json")]
-    snapshot_id = str(context_snapshot_id or "").strip()
-    if _CONTEXT_SNAPSHOT_ID_RE.fullmatch(snapshot_id):
-        paths.append(os.path.join(saved, "request_contexts", f"{snapshot_id}.json"))
+    if snapshot is not None:
+        paths.append(snapshot)
     return paths
 
 
@@ -71,7 +70,7 @@ def _write_context_record(record: Dict[str, Any], context_snapshot_id: str = "")
     import json
     import os
 
-    for path in _context_snapshot_paths(context_snapshot_id):
+    for path in _context_snapshot_paths(context_snapshot_id, hardcore=bool(record.get("hardcore_scope"))):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(record, handle, ensure_ascii=False, indent=2)
@@ -103,6 +102,8 @@ def _save_last_request_context(req, character_name: str = "") -> None:
             "token_usage": _compute_token_usage(messages),
             "messages": messages,
         }
+        if scope := extra_raw.get("hardcore_context_scope"):
+            record["hardcore_scope"] = scope
         _write_context_record(record, context_snapshot_id)
     except Exception as _e:
         logger.debug(f"[ContextSave] {format_exception(_e)}")
@@ -116,7 +117,10 @@ def _save_last_response_context(req, response: LLMResponse, *, raw_response_text
     try:
         extra_raw = getattr(req, "extra", {}) or {}
         context_snapshot_id = str(extra_raw.get("context_snapshot_id") or "").strip()
-        paths = _context_snapshot_paths(context_snapshot_id)
+        scope = extra_raw.get("hardcore_context_scope")
+        paths = _context_snapshot_paths(context_snapshot_id, hardcore=bool(scope))
+        if not paths:
+            return
         record: Dict[str, Any] = {}
         # Prefer the immutable request snapshot; it cannot be overwritten by a
         # concurrently finishing response from another Mita.
@@ -139,6 +143,8 @@ def _save_last_response_context(req, response: LLMResponse, *, raw_response_text
                 "extra": {},
                 "messages": redact_image_payloads(getattr(req, "messages", [])),
             }
+        if scope:
+            record["hardcore_scope"] = scope
         usage = getattr(response, "usage", None)
         record.update({
             "response_timestamp": datetime.now(tz=timezone.utc).isoformat(),
@@ -276,6 +282,7 @@ class ChatModel:
         suppress_failure_events = bool(request_options.get("suppress_failure_events", False))
         cancellation = request_options.get("cancellation")
         suppress_capture = request_options.get("suppress_context_capture") is True
+        hardcore_context_scope = request_options.get("hardcore_context_scope")
         preflight = request_options.get("provider_preflight")
 
         self._log_generation_start(preset_id)
@@ -350,7 +357,11 @@ class ChatModel:
             # UI context inspection must identify this exact request even when
             # finetune collection is disabled or several Mitas answer at once.
             if not suppress_capture:
-                req.extra["context_snapshot_id"] = f"ctx_{uuid.uuid4().hex}"
+                if hardcore_context_scope:
+                    req.extra["context_snapshot_id"] = f"hc_ctx_{uuid.uuid4().hex}"
+                    req.extra["hardcore_context_scope"] = hardcore_context_scope
+                else:
+                    req.extra["context_snapshot_id"] = f"ctx_{uuid.uuid4().hex}"
             req.extra["http_timeout_seconds"] = float(request_timeout)
             if preset_settings.protocol_id == "openrouter_default":
                 routing = normalize_openrouter_routing(preset_settings.openrouter_routing)
@@ -372,9 +383,8 @@ class ChatModel:
                     str(context_character_id or ''), str(context_character_name or ''),
                 )
             _char = None
-            # The Sandbox context viewer is a normal user-facing diagnostic,
-            # not a debug-only feature. Its fallback file must therefore be
-            # captured for every request.
+            # Capture before the response can be written. Hardcore requests only
+            # use the snapshot attached to their exact memory owner and reply.
             try:
                 # This is executed on a generation worker, not the UI thread.
                 # Save synchronously so a response cannot race ahead and replace
@@ -417,6 +427,7 @@ class ChatModel:
             response_text.raw["context_snapshot_id"] = str(
                 (_last_req[0].extra or {}).get("context_snapshot_id") or ""
             )
+        if response_text and _last_req[0] and not suppress_capture and not hardcore_context_scope:
             try:
                 from managers.finetune_collector import FineTuneCollector
                 fc = FineTuneCollector.instance

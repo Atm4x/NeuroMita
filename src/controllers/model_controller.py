@@ -2013,7 +2013,8 @@ class ModelController(GenerationService, ModelStateService):
                     request_options_override={
                         "trace_id": trace_id,
                         "cancellation": request.cancellation,
-                        **({"suppress_context_capture": True, "provider_preflight": preflight,
+                        **({"hardcore_context_scope": (scope.session_id, scope.branch_id, scope.owner_id),
+                            "provider_preflight": preflight,
                             "suppress_failure_events": True} if exact else {}),
                         "failure_context": {
                             "message_id": ConversationMessageIds.incoming(req_id) if req_id else "",

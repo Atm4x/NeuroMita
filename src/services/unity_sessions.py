@@ -4,16 +4,19 @@ from dataclasses import asdict, dataclass
 from contextlib import contextmanager
 from contextvars import ContextVar
 from hashlib import sha256
+import json
 import re
 import sqlite3
 from threading import RLock, get_ident
 from uuid import NAMESPACE_URL, uuid5
 
+from core.app_paths import request_context_snapshot_path
 from domain.hardcore_chat import (
     HARDCORE_CHAT_PAGE_SIZE, HardcoreReplyRef, HardcoreTranscriptCursor, HardcoreTranscriptPage, HardcoreTranscriptRow,
 )
 from domain.timeline import EventKind, InvalidTimelineOperation, JsonDocument, TimelineConflict, TimelineNotFound
 from .session_timeline import SessionTimeline
+from .timeline_history_queries import message_content_text
 from .unity_timeline import UnityTimelineIngress
 from core.state_barrier import StateUnavailable
 
@@ -470,14 +473,15 @@ class UnitySessions:
                     )
                     rows[sequence] = HardcoreTranscriptRow(
                         sequence, item.get("time", ""),
-                        actors[owner] if speaker == owner else "Player", str(item["content"]), reply,
+                        actors[owner] if speaker == owner else "Player",
+                        message_content_text(item["content"]), reply,
                     )
             page_rows = tuple(sorted(rows.values())[-limit:])
             older = HardcoreTranscriptCursor(*scope, page_rows[0].sequence) if len(rows) > limit else None
             return active_hardcore, revision, HardcoreTranscriptPage(page_rows, cursor, older), roster
 
     def desktop_hardcore_reply_details(self, ref: HardcoreReplyRef, *, transcript=False, actor_owner=""):
-        """Return safe facts recorded with this reply, never the prompt or raw snapshot."""
+        """Read the exact reply and its diagnostic snapshot for the current memory owner."""
         with self._lock:
             _, branch = self._desktop_hardcore_branch(transcript=transcript)
             if (branch is None or (ref.session_id, ref.branch_id) != (branch.session_id, branch.branch_id)
@@ -490,7 +494,20 @@ class UnitySessions:
             details = self.runtime.history_queries.reply_details(
                 branch.branch_id, ref.owner_id, ref.event_id, through=branch.head_sequence,
             )
-            return dict(details, character_name=template) if details is not None else None
+            if details is None:
+                return None
+            snapshot_id = details.pop("context_snapshot_id", None)
+            path = request_context_snapshot_path(snapshot_id, hardcore=True)
+            if path is not None:
+                try:
+                    snapshot = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    snapshot = None
+                if (isinstance(snapshot, dict) and snapshot.get("context_snapshot_id") == snapshot_id
+                        and snapshot.get("hardcore_scope") == [ref.session_id, ref.branch_id, ref.owner_id]
+                        and isinstance(snapshot.get("messages"), list) and snapshot["messages"]):
+                    return {**snapshot, **details, "character_name": template}
+            return dict(details, character_name=template)
 
     def hardcore_readiness(self):
         branch = self.runtime.repository.get_branch(self.runtime.selection.branch_id)

@@ -345,7 +345,7 @@ class ChatPanel(QWidget):
                 return
             from ui.dialogs.context_viewer_dialog import ContextViewerDialog
 
-            ContextViewerDialog(effect.data, parent=self, response_only=True).exec()
+            ContextViewerDialog(effect.data, parent=self, response_only=not bool(effect.data.get("messages"))).exec()
             return
         if isinstance(effect, ChatImagesStaged):
             for image in effect.images:

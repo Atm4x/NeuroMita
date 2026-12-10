@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 
@@ -9,6 +10,15 @@ def base_dir() -> Path:
     if configured:
         return Path(configured).expanduser().resolve()
     return Path(__file__).resolve().parents[2]
+
+
+def request_context_snapshot_path(snapshot_id: str, *, hardcore: bool = False) -> Path | None:
+    prefix = "hc_ctx_" if hardcore else "ctx_"
+    if not isinstance(snapshot_id, str) or not re.fullmatch(prefix + r"[0-9a-f]{32}", snapshot_id, re.IGNORECASE):
+        return None
+    root = Path(os.environ.get("NEUROMITA_BASE_DIR", "") or ".") / "SavedMessages"
+    folder = "hardcore_request_contexts" if hardcore else "request_contexts"
+    return root / folder / f"{snapshot_id}.json"
 
 
 def settings_dir(*, create: bool = False) -> Path:

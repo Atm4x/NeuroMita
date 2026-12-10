@@ -1,6 +1,7 @@
 from contextlib import nullcontext
 from dataclasses import replace
 from hashlib import sha256
+import json
 from pathlib import Path
 import sqlite3
 import sys
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from core.app_paths import request_context_snapshot_path
 from core.state_barrier import StateUnavailable
 from domain.timeline import CausalLink, CausalRelation, EventKind, JsonDocument, TimelineConflict, InvalidTimelineOperation
 from services.session_timeline import SessionTimeline
@@ -647,7 +649,9 @@ class UnitySessionTests(unittest.TestCase):
         })
         lines = self.service.desktop_hardcore_view()[2].rows
         refs = {row.reply.event_id: row.reply for row in lines if row.reply}
-        self.assertIsNone(next(row for row in lines if row.speaker == "Player").reply)
+        player_row = next(row for row in lines if row.speaker == "Player")
+        self.assertIsNone(player_row.reply)
+        self.assertEqual(player_row.content, "Exact player line")
         a_ref = refs[a_reply.event_id]
         b_ref = refs[b_reply.event_id]
         result = self.service.desktop_hardcore_reply_details(a_ref)
@@ -670,6 +674,46 @@ class UnitySessionTests(unittest.TestCase):
         self.assertIsNotNone(self.service.desktop_hardcore_reply_details(refs[reacted.event_id]))
         self.service.reset_actor_memory(session, branch, "exact_a", "replace-a", "Kind")
         self.assertIsNone(self.service.desktop_hardcore_reply_details(refs[reacted.event_id]))
+
+    def test_desktop_reply_snapshot_is_scoped_to_the_current_memory_owner(self):
+        from handlers.chat_handler import _save_last_request_context
+        from types import SimpleNamespace
+
+        self.prepare_hardcore("iron-start")
+        run = self.finish("iron-start")
+        session, branch = run["target_session_id"], run["target_branch_id"]
+        a = self.service.bind_actor_memory(session, branch, "exact_a", "Kind")
+        b = self.service.bind_actor_memory(session, branch, "exact_b", "Kind")
+        snapshot_id = "hc_ctx_" + "a" * 32
+        timeline = self.runtime.timeline
+        reply = timeline.publish(
+            EventKind.CHARACTER_MESSAGE,
+            {"content": "Answer", "message": {"context_snapshot_id": snapshot_id}},
+            actor_id=a.owner_id, observers=(a.owner_id,), key="reply-with-context",
+        )
+        ref = next(row.reply for row in self.service.desktop_hardcore_view()[2].rows
+                   if row.reply and row.reply.event_id == reply.event_id)
+        with patch.dict("os.environ", {"NEUROMITA_BASE_DIR": self.temp.name}):
+            fallback = Path(self.temp.name) / "SavedMessages" / "last_request_context.json"
+            fallback.parent.mkdir()
+            fallback.write_text("sandbox", encoding="utf-8")
+            messages = [{"role": "user", "content": "Exact input"}]
+            request = SimpleNamespace(messages=messages, extra={
+                "context_snapshot_id": snapshot_id,
+                "hardcore_context_scope": (session, branch, a.owner_id),
+            })
+            _save_last_request_context(request, character_name="Kind")
+            result = self.service.desktop_hardcore_reply_details(ref)
+            self.assertEqual(result["messages"], messages)
+            self.assertEqual(fallback.read_text(encoding="utf-8"), "sandbox")
+            path = request_context_snapshot_path(snapshot_id, hardcore=True)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["hardcore_scope"] = [session, branch, b.owner_id]
+            path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertNotIn("messages", self.service.desktop_hardcore_reply_details(ref))
+            _save_last_request_context(request)
+            self.service.reset_actor_memory(session, branch, "exact_a", "replace-a", "Kind")
+            self.assertIsNone(self.service.desktop_hardcore_reply_details(ref))
 
     def test_direct_preview_only_reports_exact_text_and_admits_without_provider_evidence(self):
         normal = self.call("hardcore_readiness")

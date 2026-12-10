@@ -6,6 +6,7 @@ import re
 from threading import RLock
 from typing import Callable, TypeVar
 
+from core.app_paths import request_context_snapshot_path
 from domain.timeline import CausalRelation, EventKind, TimelineNotFound
 from domain.timeline.models import require_id
 from domain.timeline.ports import TimelineRepository
@@ -13,6 +14,18 @@ from domain.timeline.projections import CharacterMessageProjection, KnownEvent
 from domain.timeline.time import display_timestamp
 
 T = TypeVar("T")
+
+
+def message_content_text(value) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(
+            part["text"] for part in value
+            if isinstance(part, dict) and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+        )
+    return ""
 
 
 @dataclass(slots=True)
@@ -104,7 +117,7 @@ class TimelineHistoryQueries:
 
     def reply_details(self, branch_id: str, owner_id: str, event_id: str, *,
                       through: int | None = None) -> dict | None:
-        """Recorded response facts for an exact visible reply, not the original LLM prompt.
+        """Return response facts and the snapshot reference for an exact visible reply.
 
         The caller authorizes the branch and memory owner. Never falls back to
         a different message, owner or branch.
@@ -137,12 +150,16 @@ class TimelineHistoryQueries:
         # Do not expose a UnityEvent's description: it may be a concatenated
         # internal prompt preview, not structured user-facing game data.
         player_message = ""
+        snapshot_id = original.get("context_snapshot_id")
+        snapshot_path = request_context_snapshot_path(snapshot_id, hardcore=True)
         world = original.get("context_world")
         through = world.get("through") if isinstance(world, dict) else None
         from_branch = world.get("branch_id") if isinstance(world, dict) else None
-        if from_branch == branch_id and type(through) is int and 0 <= through < reply.sequence:
-            link = next((link for link in reply.links if link.relation is CausalRelation.REPLY_TO), None)
-            if link is not None:
+        link = next((link for link in reply.links if link.relation is CausalRelation.REPLY_TO), None)
+        if link is not None:
+            snapshot_for_reply = snapshot_path
+            snapshot_path = None
+            if from_branch == branch_id and type(through) is int and 0 <= through < reply.sequence:
                 try:
                     trigger = self.repository.get_event(branch_id, link.event_id)
                 except TimelineNotFound:
@@ -154,14 +171,8 @@ class TimelineHistoryQueries:
                     value = trigger.payload.to_dict().get("content")
                     visible_trigger = self.message_by_event(branch_id, owner_id, trigger.event_id, through=head)
                     if visible_trigger and visible_trigger.get("content") == value:
-                        if isinstance(value, str):
-                            player_message = value
-                        elif isinstance(value, list):
-                            player_message = "\n".join(
-                                item.get("text", "") for item in value
-                                if isinstance(item, dict) and item.get("type") == "text"
-                                and isinstance(item.get("text"), str)
-                            )
+                        player_message = message_content_text(value)
+                        snapshot_path = snapshot_for_reply
 
         # The timeline deliberately excludes raw response / reasoning and
         # provider dumps. Only names of recorded game intent types are
@@ -174,14 +185,17 @@ class TimelineHistoryQueries:
             if isinstance(intent, dict) and isinstance(intent.get("type"), str)
             and re.fullmatch(r"[a-z][a-z0-9_.-]{0,80}", intent["type"])
         )) if isinstance(segments, list) else ()
-        if not player_message and not game_intents:
+        if not player_message and not game_intents and snapshot_path is None:
             return None
-        return {
+        result = {
             "response": content,
             "response_timestamp": display_timestamp(reply.occurred_at),
             "player_message": player_message,
             "game_intents": game_intents,
         }
+        if snapshot_path is not None:
+            result["context_snapshot_id"] = snapshot_id
+        return result
 
     def page(self, branch_id: str, character_id: str, *, limit: int, offset: int = 0) -> tuple[dict, ...]:
         if type(limit) is not int or type(offset) is not int or limit <= 0 or offset < 0:
