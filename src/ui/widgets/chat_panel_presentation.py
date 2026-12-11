@@ -99,6 +99,7 @@ class ChatHardcoreReplyContextRequested(UiIntent):
 @dataclass(frozen=True, slots=True)
 class ChatHardcoreReplyContextLoaded(UiEffect):
     data: dict[str, Any] | None
+    ref: HardcoreReplyRef
 
 
 @dataclass(frozen=True, slots=True)

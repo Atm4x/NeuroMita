@@ -298,7 +298,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
                     ref, transcript=selected, actor_owner=owner,
                 ):
                     return
-            self.emit_effect(ChatHardcoreReplyContextLoaded(data))
+            self.emit_effect(ChatHardcoreReplyContextLoaded(data, ref))
 
         self.run_latest("hardcore-reply-context", worker, applied, lambda _error: applied(None))
 

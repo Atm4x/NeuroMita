@@ -9,6 +9,7 @@ from PyQt6.QtCore import QBuffer, QEvent, QIODevice, QPoint, QRectF, QSize, Qt, 
 from PyQt6.QtGui import QColor, QIcon, QKeyEvent, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -26,7 +27,7 @@ from localization.live import register, tr_set
 from ui.chat.chat_widget import ChatWidget
 from ui.chat.dialogue_presentation import format_conversation_title, format_runtime_source
 from ui.chat.message_widget import MessageWidget
-from domain.hardcore_chat import HARDCORE_CHAT_PAGE_SIZE
+from domain.hardcore_chat import HARDCORE_CHAT_PAGE_SIZE, HardcoreReplyRef
 from ui.widgets.chat_panel_presentation import (
     ChatCaptureScreenRequested,
     ChatClearStagedRequested,
@@ -73,6 +74,7 @@ class ChatPanel(QWidget):
         self._view_model = view_model
         self._actions = actions
         self._state: ChatPanelState = view_model.state
+        self._open_hardcore_context: tuple[QDialog, HardcoreReplyRef, int, str] | None = None
         self._staged_images: list[bytes] = []
         self._conversation_title_label: QLabel | None = None
         self._conversation_source_label: QLabel | None = None
@@ -120,6 +122,10 @@ class ChatPanel(QWidget):
     def render(self, state: ChatPanelState) -> None:
         old = self._state
         self._state = state
+        if self._open_hardcore_context is not None:
+            dialog, ref, revision, owner = self._open_hardcore_context
+            if dialog.isVisible() and not self._hardcore_context_current(ref, revision, owner):
+                dialog.reject()
         if self._conversation_title_label is not None:
             self._conversation_title_label.setText(
                 format_conversation_title(state.dialogue_snapshot, state.character_id)
@@ -404,8 +410,20 @@ class ChatPanel(QWidget):
         if self._state.can_submit:
             self._actions.send_message()
 
+    def _hardcore_context_current(self, ref: HardcoreReplyRef, revision: int, owner: str) -> bool:
+        # The existing transcript projection carries the exact active actor epochs.
+        # Do not invalidate an inspector for pagination or another actor's reset.
+        state = self._state
+        return (state.read_only and state.mode_revision == revision and state.hardcore_owner == owner
+                and state.hardcore_projection_id == ref.branch_id
+                and any(owner_id == ref.owner_id for owner_id, _ in state.hardcore_roster))
+
     def _handle_effect(self, effect) -> None:
         if isinstance(effect, ChatHardcoreReplyContextLoaded):
+            revision, owner = self._state.mode_revision, self._state.hardcore_owner
+            if (self._open_hardcore_context is not None
+                    or not self._hardcore_context_current(effect.ref, revision, owner)):
+                return
             if effect.data is None:
                 QMessageBox.information(
                     self, _("Контекст ответа недоступен", "Response context unavailable"),
@@ -415,10 +433,16 @@ class ChatPanel(QWidget):
                 return
             from ui.dialogs.context_viewer_dialog import ContextViewerDialog
 
-            ContextViewerDialog(
+            dialog = ContextViewerDialog(
                 effect.data, parent=self, initial_tab="response",
                 response_only=not bool(effect.data.get("messages")),
-            ).exec()
+            )
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            self._open_hardcore_context = (dialog, effect.ref, revision, owner)
+            try:
+                dialog.exec()
+            finally:
+                self._open_hardcore_context = None
             return
         if isinstance(effect, ChatImagesStaged):
             for image in effect.images:
