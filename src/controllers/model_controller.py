@@ -977,6 +977,7 @@ class ModelController(GenerationService, ModelStateService):
                 unavailable = True
             self.event_bus.emit("history_loaded", {
                 **response_base, "sandbox_scoped": sandbox_projection, "sandbox_unavailable": unavailable,
+                "desktop_sandbox_scope": self._history_sandbox_scope,
                 "messages": messages, "total_messages": self.total_messages_in_history,
                 "loaded_offset": self.loaded_messages_offset,
             })
@@ -1046,6 +1047,7 @@ class ModelController(GenerationService, ModelStateService):
                     "messages": self._project_desktop_sandbox_history(page),
                     "loaded_offset": self.loaded_messages_offset, "character_id": requested_character_id,
                     "history_guard": history_guard, "sandbox_scoped": True,
+                    "desktop_sandbox_scope": scope,
                 })
                 return
             if sessions is not None and sessions.active_requires_exact_actor_memory():

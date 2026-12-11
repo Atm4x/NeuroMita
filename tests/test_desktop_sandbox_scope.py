@@ -28,6 +28,13 @@ def sessions(tmp_path):
     return UnitySessions(SimpleNamespace(runtime=runtime), store)
 
 
+@pytest.fixture(scope="session")
+def qt_app():
+    from PyQt6.QtWidgets import QApplication
+
+    return QApplication.instance() or QApplication([])
+
+
 def publish(runtime, text):
     ConversationTimeline(runtime).record_message(
         {"message_id": "same-id", "content": text}, ("Kind",), actor_id="Player", player=True,
@@ -370,3 +377,110 @@ def test_hardcore_projection_revision_rejects_stale_branch_head(sessions):
     assert sessions.desktop_hardcore_revision_current(revision, transcript=True)
     publish(sessions.runtime, "a different world head")
     assert not sessions.desktop_hardcore_revision_current(revision, transcript=True)
+
+
+def test_offscreen_stock_editor_clicks_preserve_widget_and_switch_only_the_session(monkeypatch, sessions, qt_app):
+    from unittest.mock import Mock
+
+    from controllers.gui import chat_panel_view_model as panel_vm
+    from ui.widgets.chat_panel import ChatPanel
+    from ui.widgets.chat_panel_presentation import ChatPanelActions
+
+    publish(sessions.runtime, "original Sandbox")
+    transition(sessions, hardcore(sessions))
+    settings = Mock()
+    settings.get.side_effect = lambda _, default=None: default
+    services = SimpleNamespace(get_optional=lambda cls: sessions if cls is UnitySessions else None)
+    monkeypatch.setattr(panel_vm, "use", lambda *_: settings)
+    monkeypatch.setattr(panel_vm, "services", lambda: services)
+    model = panel_vm.ChatPanelViewModel(host=None, backend_ready=lambda: True)
+    model.run_coalesced = lambda _, worker, apply: apply(worker())
+    model.update_state(character_id="Kind", backend_ready=True)
+    calls = ChatPanelActions(*(Mock() for _ in range(8)))
+    panel = ChatPanel(None, model, calls)
+    try:
+        panel.show()
+        qt_app.processEvents()
+        model._refresh_hardcore_view()
+        assert panel.read_only
+        assert panel._hardcore_chat.isVisible()
+        assert panel._sandbox_mode.isEnabled()
+        ordinary_entry = panel.user_entry
+        ordinary_chat = panel.chat_window
+        panel._sandbox_mode.click()
+        assert panel.chat_window is ordinary_chat and panel.user_entry is ordinary_entry
+        assert panel.chat_window.isVisible()
+        assert not panel.user_entry.isReadOnly()
+        panel.user_entry.setPlainText("typed in the original Qt editor")
+        panel.send_button.click()
+        calls.send_message.assert_called_once()
+        panel._hardcore_mode.click()
+        assert panel.read_only and panel._hardcore_chat.isVisible()
+        panel.send_button.click()
+        calls.send_message.assert_called_once()
+        panel._sandbox_mode.click()
+        assert panel.user_entry is ordinary_entry and panel.chat_window.isVisible()
+        calls.enter_sandbox_view.assert_called()
+    finally:
+        model.close()
+        panel.close()
+
+
+def test_scoped_edit_and_delete_use_the_card_owner_and_never_ambient_hardcore(monkeypatch, sessions):
+    from controllers.gui import app_shell_controller as shell
+
+    runtime = sessions.runtime
+    regular = runtime.timeline.branch
+    conversation = ConversationTimeline(runtime)
+    publish(runtime, "ordinary message")
+    conversation.record_message({"message_id":"later","content":"ordinary assistant"}, ("Kind",),
+                                actor_id="Kind")
+    hc = hardcore(sessions)
+    transition(sessions, hc)
+    publish(runtime, "Hardcore message with the same id")
+    scope = sessions.desktop_sandbox_scope("Kind")
+    registry = SimpleNamespace(get_optional=lambda cls: {UnitySessions: sessions,
+                               ConversationTimeline: conversation}.get(cls))
+    monkeypatch.setattr(shell, "services", lambda: registry)
+    guard = (123, 10, True)
+    view = SimpleNamespace(chat_history_guard=guard, chat_history_only=False)
+    fake = SimpleNamespace(_view=view, current_character_id=lambda:"Kind")
+    update = shell.AppShellController.update_desktop_sandbox_message
+    assert update(fake, scope, (123, 9, True), "same-id", edit=True) == (False, "")
+    view.chat_history_only = True
+    assert update(fake, scope, guard, "same-id", edit=True) == (False, "")
+    view.chat_history_only = False
+    assert update(fake, scope, guard, "later", edit=True) == (False, "")
+    assert update(fake, scope, guard, "missing", edit=False) == (False, "")
+    assert update(fake, scope, guard, "same-id", edit=True) == (True, "ordinary message")
+    assert runtime.history_queries.count(regular.branch_id, "Kind") == 0
+    assert runtime.history_queries.count(hc.branch_id, "Kind") == 1
+    assert conversation.messages("Kind")[0]["content"] == "Hardcore message with the same id"
+    with conversation.use_runtime(sessions.desktop_sandbox_runtime(scope)):
+        conversation.record_message({"message_id":"new-send","content":"new Sandbox"}, ("Kind",),
+                                    actor_id="Player", player=True)
+    assert update(fake, scope, guard, "new-send", edit=False) == (True, "")
+    assert runtime.history_queries.count(regular.branch_id, "Kind") == 0
+    assert runtime.history_queries.count(hc.branch_id, "Kind") == 1
+    with sessions.desktop_sandbox_access(scope) as timeline:
+        timeline.publish(EventKind.CONTEXT_RESET, observers=("Kind",), key="retire-old-card")
+    assert update(fake, scope, guard, "new-send", edit=False) == (False, "")
+
+
+def test_qt_menu_adds_only_scoped_edits_to_sandbox_message_card(qt_app):
+    from ui.chat.message_widget import MessageWidget
+
+    ordinary = MessageWidget(role="user", content_text="draft", message_id="visible-message")
+    archive = MessageWidget(role="user", content_text="archived", message_id="visible-message", read_only=True)
+    scoped = MessageWidget(role="user", content_text="scoped", message_id="visible-message", read_only=True,
+                           scoped_edits=True)
+
+    def actions(widget):
+        menu = widget._build_context_menu()
+        return {action.text() for action in menu.actions() if not action.isSeparator()}
+
+    normal, sealed, permitted = (actions(widget) for widget in (ordinary, archive, scoped))
+    assert sealed < permitted < normal
+    actions_added = permitted - sealed
+    assert actions_added in ({"Edit", "Delete"}, {"Редактировать", "Удалить"})
+    assert qt_app is not None

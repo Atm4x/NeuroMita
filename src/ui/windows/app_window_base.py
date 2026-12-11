@@ -175,6 +175,7 @@ class AppWindowBase(QMainWindow):
         self._history_load_inflight = False
         self._history_load_request_id = ""
         self._desktop_sandbox_pending = None
+        self._desktop_sandbox_history_scope = None
         self._user_entry_revision = 0
         self._chat_presentation = ChatPresentationCoordinator()
         self._pending_chat_error = None
@@ -595,7 +596,7 @@ class AppWindowBase(QMainWindow):
 
     def start_desktop_sandbox_send(self, request_id, text, history_guard):
         pending = self._desktop_sandbox_pending
-        if pending and pending[0] == history_guard:
+        if pending:
             return False
         self._desktop_sandbox_pending = (history_guard, request_id, self._user_entry_revision)
         self.render_outgoing_message(
@@ -655,7 +656,8 @@ class AppWindowBase(QMainWindow):
         ))
         for row in reversed(rows) if insert_at_start else rows:
             message_renderer.insert_message(
-                self._chat_render_context, insert_at_start=insert_at_start, **row,
+                self._chat_render_context, insert_at_start=insert_at_start,
+                **self._desktop_sandbox_card_options(), **row,
             )
 
     def _on_history_loaded(self, data: dict):
@@ -718,6 +720,7 @@ class AppWindowBase(QMainWindow):
         chat_window.setUpdatesEnabled(False)
         try:
             self.render_chat_cleared(reset_presentation=False)
+            self._desktop_sandbox_history_scope = payload.get("desktop_sandbox_scope") if payload.get("sandbox_scoped") else None
             for entry in messages:
                 self._render_history_entry(entry, character_id=response_character_id)
             for command in plan.replay:
@@ -1085,6 +1088,7 @@ class AppWindowBase(QMainWindow):
             self._chat_presentation.reset()
             self._history_load_inflight = False
             self._history_load_request_id = ""
+            self._desktop_sandbox_history_scope = None
         else:
             self._chat_presentation.mark_streams_unmounted()
         self._chat_render_context.reset_transient_state()
@@ -1164,6 +1168,29 @@ class AppWindowBase(QMainWindow):
             return False
         return "history_guard" not in (payload or {}) or payload["history_guard"] == guard
 
+    def _desktop_sandbox_card_options(self):
+        guard = self.chat_history_guard
+        if not guard or not guard[2]:
+            return {}
+        scope = self._desktop_sandbox_history_scope
+        return {
+            "read_only": True,
+            "scoped_edit": (None if scope is None else
+                            lambda mid, *, edit: self._update_desktop_sandbox_card(scope, guard, mid, edit=edit)),
+        }
+
+    def _update_desktop_sandbox_card(self, scope, guard, message_id, *, edit):
+        if (self._desktop_sandbox_pending or self.chat_history_only
+                or guard != self.chat_history_guard or scope != self._desktop_sandbox_history_scope):
+            return
+        changed, text = self._shell_actions.update_desktop_sandbox_message(scope, guard, message_id, edit=edit)
+        if not changed:
+            return
+        if edit and self.user_entry is not None:
+            self.user_entry.insertPlainText(text)
+            self.user_entry.setFocus()
+        self.reload_sandbox_history()
+
     def _ambient_chat_events_allowed(self):
         panel = self._chat_panel_view
         return panel is None or not (panel.read_only or panel.history_guard[2])
@@ -1202,6 +1229,8 @@ class AppWindowBase(QMainWindow):
         if not self._history_payload_allowed(data):
             return
         if getattr(self, "chat_window", None) is None:
+            return
+        if data.get("sandbox_scoped") and data.get("desktop_sandbox_scope") != self._desktop_sandbox_history_scope:
             return
         messages_to_prepend = data.get("messages", [])
         if not messages_to_prepend:
@@ -1849,7 +1878,6 @@ class AppWindowBase(QMainWindow):
     def _render_chat_command(self, command: ChatRenderCommand):
         if not self._chat_render_context.is_bound:
             return False
-        history_guard = self.chat_history_guard
         return message_renderer.insert_message(
             self._chat_render_context,
             command.role,
@@ -1862,7 +1890,7 @@ class AppWindowBase(QMainWindow):
             sample_id=command.sample_id or None,
             context_snapshot_id=command.context_snapshot_id or None,
             delivery_error=command.delivery_error,
-            read_only=bool(history_guard and history_guard[2]),
+            **self._desktop_sandbox_card_options(),
         )
 
     def _command_from_render_payload(self, data: dict) -> ChatRenderCommand:

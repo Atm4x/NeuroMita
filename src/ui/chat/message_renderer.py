@@ -335,10 +335,16 @@ def insert_message(
     context_snapshot_id=None,
     delivery_error="",
     read_only=False,
+    scoped_edit=None,
 ):
     chat_window = getattr(gui, "chat_window", None)
     if chat_window is None:
         return False
+
+    def connect_scoped_edits(widget):
+        widget._character_id = str(character_id or "")
+        widget.delete_requested.connect(lambda mid: scoped_edit(mid, edit=False))
+        widget.edit_requested.connect(lambda mid: scoped_edit(mid, edit=True))
 
     font_size = _get_font_size(gui)
     max_bw = int(gui._get_setting("CHAT_MAX_BUBBLE_WIDTH", 600))
@@ -556,6 +562,7 @@ def insert_message(
                 parent=chat_parent,
                 show_tail=is_last,
                 read_only=read_only,
+                scoped_edits=scoped_edit is not None and is_last and bool(message_id),
             )
             if not read_only and (message_id or context_snapshot_id or _ft_sample_id):
                 _connect_widget_signals(
@@ -564,6 +571,8 @@ def insert_message(
                     message_id if is_last else "",
                     character_id or "",
                 )
+            elif scoped_edit is not None and is_last and message_id:
+                connect_scoped_edits(w)
             if is_last and _pending_struct_panel is not None:
                 w.set_structured_ref(_pending_struct_panel)
             if delivery_error and role == "user":
@@ -588,11 +597,14 @@ def insert_message(
             ),
             parent=chat_parent,
             read_only=read_only,
+            scoped_edits=scoped_edit is not None and bool(message_id),
         )
         if not read_only and (message_id or context_snapshot_id or _ft_sample_id):
             _connect_widget_signals(
                 gui, msg_widget, message_id or "", character_id or ""
             )
+        elif scoped_edit is not None and message_id:
+            connect_scoped_edits(msg_widget)
         if _pending_struct_panel is not None:
             msg_widget.set_structured_ref(_pending_struct_panel)
         if delivery_error and role == "user":

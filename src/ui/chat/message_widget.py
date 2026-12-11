@@ -421,9 +421,10 @@ class MessageWidget(QWidget):
     def __init__(self, role="assistant", speaker_name="", content_text="", show_avatar=True, font_size=12,
                  message_time="", show_timestamp=True, max_bubble_width=600, sample_id=None, message_id=None,
                  context_snapshot_id=None, show_rating_controls=False, rating_callback=None, parent=None,
-                 show_tail=True, *, read_only=False, read_only_response_context=None):
+                 show_tail=True, *, read_only=False, read_only_response_context=None, scoped_edits=False):
         super().__init__(parent)
         self._read_only = bool(read_only)
+        self._scoped_edits = bool(scoped_edits)
         self._read_only_response_context = read_only_response_context
         self._role = role
         self._speaker_name = speaker_name
@@ -744,6 +745,11 @@ class MessageWidget(QWidget):
                 regen_from_action.triggered.connect(lambda: self.regenerate_from_requested.emit(self._message_id))
                 menu.addAction(regen_from_action)
 
+        if self._scoped_edits and self._role == "user" and self._message_id:
+            edit_action = QAction(_("Редактировать", "Edit"), self)
+            edit_action.triggered.connect(lambda: self.edit_requested.emit(self._message_id))
+            menu.addAction(edit_action)
+
         if self._read_only and self._role == "assistant" and self._read_only_response_context is not None:
             action = menu.addAction(_("Контекст ответа", "Response context"))
             action.triggered.connect(self._open_response_context)
@@ -758,7 +764,7 @@ class MessageWidget(QWidget):
         copy_action.triggered.connect(lambda: self._on_copy())
         menu.addAction(copy_action)
 
-        if not self._read_only and self._message_id:
+        if (not self._read_only or self._scoped_edits) and self._message_id:
             menu.addSeparator()
             del_action = QAction(_("Удалить", "Delete"), self)
             del_action.triggered.connect(lambda: self.delete_requested.emit(self._message_id))

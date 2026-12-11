@@ -25,9 +25,13 @@ from services.contracts import (
     SpeechService,
     TelegramService,
 )
-from services.unity_sessions import UnitySessions
+from services.unity_sessions import DesktopSandboxScope, UnitySessions
+from services.conversation_timeline import ConversationTimeline
+from services.timeline_history_queries import message_content_text
+from managers.timeline_history_view import TimelineHistoryView
 from core.state_barrier import StateUnavailable
 from domain.timeline.errors import InvalidTimelineOperation, TimelineNotFound
+from domain.timeline import EventKind
 from utils import getTranslationVariant as _
 
 from .async_runner import dispatch_to_gui, run_async
@@ -149,6 +153,36 @@ class AppShellController:
             return
         self._view.render_chat_cleared()
         self._event_bus.emit(Events.Chat.CLEAR_CHAT)
+
+    def update_desktop_sandbox_message(self, scope, view_guard, message_id, *, edit=False):
+        """Mutate only a card's original, still-current Sandbox projection."""
+        if (type(scope) is not DesktopSandboxScope or not isinstance(view_guard, tuple)
+                or len(view_guard) != 3 or view_guard[2] is not True
+                or view_guard != getattr(self._view, "chat_history_guard", None)
+                or getattr(self._view, "chat_history_only", False) is True
+                or scope.character_id != self.current_character_id()
+                or not isinstance(message_id, str) or not message_id):
+            return False, ""
+        sessions = services().get_optional(UnitySessions)
+        conversation = services().get_optional(ConversationTimeline)
+        if sessions is None or conversation is None:
+            return False, ""
+        try:
+            runtime = sessions.desktop_sandbox_runtime(scope)
+            with conversation.use_runtime(runtime), runtime.writing():
+                history = TimelineHistoryView(scope.character_id, None, conversation)
+                if not history.contains_message_id(message_id):
+                    return False, ""
+                if not edit:
+                    return history.delete_message(message_id), ""
+                message = conversation.find_message(message_id)
+                text = (message_content_text(message.payload.to_dict().get("content"))
+                        if message.kind is EventKind.PLAYER_MESSAGE else "")
+                if not text.strip():
+                    return False, ""
+                return history.delete_messages_from(message_id), text
+        except (InvalidTimelineOperation, StateUnavailable, TimelineNotFound):
+            return False, ""
 
     def _on_character_history_cleared(self, event) -> None:
         data = event.data or {}
