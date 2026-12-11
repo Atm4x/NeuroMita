@@ -334,6 +334,7 @@ def insert_message(
     sample_id=None,
     context_snapshot_id=None,
     delivery_error="",
+    read_only=False,
 ):
     chat_window = getattr(gui, "chat_window", None)
     if chat_window is None:
@@ -554,8 +555,9 @@ def insert_message(
                 ),
                 parent=chat_parent,
                 show_tail=is_last,
+                read_only=read_only,
             )
-            if message_id or context_snapshot_id or _ft_sample_id:
+            if not read_only and (message_id or context_snapshot_id or _ft_sample_id):
                 _connect_widget_signals(
                     gui,
                     w,
@@ -585,8 +587,9 @@ def insert_message(
                 RateChatSample(str(sample_id), int(rating))
             ),
             parent=chat_parent,
+            read_only=read_only,
         )
-        if message_id or context_snapshot_id or _ft_sample_id:
+        if not read_only and (message_id or context_snapshot_id or _ft_sample_id):
             _connect_widget_signals(
                 gui, msg_widget, message_id or "", character_id or ""
             )

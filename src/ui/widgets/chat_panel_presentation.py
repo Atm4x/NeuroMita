@@ -26,6 +26,8 @@ class ChatPanelState:
     capture_owned: bool = False
     hardcore_selected: bool = False
     hardcore_active: bool = False
+    sandbox_selected: bool = False
+    mode_revision: int = 0
     hardcore_transcript: tuple[HardcoreTranscriptRow, ...] = ()
     hardcore_roster: tuple[tuple[str, str], ...] = ()
     hardcore_owner: str = ""
@@ -37,7 +39,13 @@ class ChatPanelState:
 
     @property
     def read_only(self) -> bool:
-        return self.hardcore_selected or self.hardcore_active
+        return self.hardcore_selected or (self.hardcore_active and not self.sandbox_selected)
+
+    @property
+    def composer_locked(self) -> bool:
+        # Until the native request path can pin a Sandbox turn, never send a
+        # desktop turn to the ambient game branch.
+        return self.read_only or self.hardcore_active
 
     @property
     def asr_busy(self) -> bool:
@@ -45,7 +53,7 @@ class ChatPanelState:
 
     @property
     def can_submit(self) -> bool:
-        return self.can_send and not self.read_only and not self.asr_busy
+        return self.can_send and not self.composer_locked and not self.asr_busy
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +70,7 @@ class ChatPanelActions:
     open_settings: Callable[[str], Any]
     show_image: Callable[[bytes], Any]
     surface_ready: Callable[[Any], Any]
+    enter_sandbox_view: Callable[[], Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)

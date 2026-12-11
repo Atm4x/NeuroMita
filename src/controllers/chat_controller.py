@@ -1459,7 +1459,14 @@ class ChatController(ChatService, GenerationActivityService):
     def _get_current_character_id(self) -> str:
         return use(CharacterRegistry).current_id()
 
+    @staticmethod
+    def _ambient_hardcore_blocks_desktop_edit() -> bool:
+        sessions = services().get_optional(UnitySessions)
+        return sessions is not None and sessions.active_requires_exact_actor_memory()
+
     def _on_delete_message(self, event: Event):
+        if self._ambient_hardcore_blocks_desktop_edit():
+            return
         data = event.data or {}
         message_id = data.get("message_id", "")
         character_id = data.get("character_id", "") or self._get_current_character_id()
@@ -1485,6 +1492,8 @@ class ChatController(ChatService, GenerationActivityService):
             logger.warning(f"[ChatController] Сообщение {message_id} не найдено")
 
     def _on_delete_messages_from(self, event: Event):
+        if self._ambient_hardcore_blocks_desktop_edit():
+            return
         data = event.data or {}
         message_id = data.get("message_id", "")
         character_id = data.get("character_id", "") or self._get_current_character_id()
@@ -1524,6 +1533,8 @@ class ChatController(ChatService, GenerationActivityService):
         сохранённый запрос. Дубля пузыря не будет: путь SEND_MESSAGE сам эхо не
         рисует, а image-пузыри защищены флагом images_shown из исходной отправки.
         """
+        if self._ambient_hardcore_blocks_desktop_edit():
+            return
         data = event.data if isinstance(event.data, dict) else {}
         message_id = str(data.get("message_id") or "")
         character_id = str(data.get("character_id") or "")
@@ -1675,6 +1686,8 @@ class ChatController(ChatService, GenerationActivityService):
         })
 
     def _on_regenerate(self, event: Event):
+        if self._ambient_hardcore_blocks_desktop_edit():
+            return
         data = event.data or {}
         character_id = data.get("character_id", "") or self._get_current_character_id()
         character = self._get_character_ref(character_id)
@@ -1815,6 +1828,8 @@ class ChatController(ChatService, GenerationActivityService):
 
     def _on_regenerate_from(self, event: Event):
         """Delete everything after (and including) the message after the target, then re-send it."""
+        if self._ambient_hardcore_blocks_desktop_edit():
+            return
         data = event.data or {}
         message_id = data.get("message_id", "")
         character_id = data.get("character_id", "") or self._get_current_character_id()

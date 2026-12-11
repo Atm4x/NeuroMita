@@ -106,6 +106,10 @@ class ChatPanel(QWidget):
         return self._state.read_only
 
     @property
+    def history_guard(self) -> tuple:
+        return (id(self), self._state.mode_revision, self._state.hardcore_active and not self._state.read_only)
+
+    @property
     def staged_images(self) -> list[bytes]:
         return self._staged_images
 
@@ -113,6 +117,7 @@ class ChatPanel(QWidget):
         return list(self._staged_images)
 
     def render(self, state: ChatPanelState) -> None:
+        old = self._state
         self._state = state
         if self._conversation_title_label is not None:
             self._conversation_title_label.setText(
@@ -125,10 +130,10 @@ class ChatPanel(QWidget):
         read_only = state.read_only
         if self._conversation_title_label is not None:
             self._sandbox_mode.setChecked(not read_only)
-            self._sandbox_mode.setEnabled(not state.hardcore_active)
+            self._sandbox_mode.setEnabled(True)
             self._hardcore_mode.setChecked(read_only)
-            self._history_button.setVisible(not read_only)
-            self._clear_button.setVisible(not read_only)
+            self._history_button.setVisible(not state.composer_locked)
+            self._clear_button.setVisible(not state.composer_locked)
             self._composer.setVisible(not read_only)
             self.chat_window.setVisible(not read_only)
             self._hardcore_chat.setVisible(read_only)
@@ -148,14 +153,21 @@ class ChatPanel(QWidget):
                 self._hardcore_scroll_timer.stop()
                 self._hardcore_chat.clear_messages()
                 self._shown_hardcore_rows = ()
-        self.composer_warning_label.setText(state.warning)
-        self.composer_bar.setVisible(not state.blocked)
-        self.composer_warning.setVisible(state.blocked)
+        sandbox_history = state.hardcore_active and not state.read_only
+        self.composer_warning_label.setText(
+            _("Отправка из Песочницы во время хардкора пока недоступна.",
+              "Sending from Sandbox during Hardcore is not available yet.") if sandbox_history else state.warning
+        )
+        self.composer_bar.setVisible(not state.blocked and not state.composer_locked)
+        self.composer_warning.setVisible(state.blocked or sandbox_history)
         cancel_mode = state.active_generation_count > 0
         self._set_send_button_mode(cancel_mode)
-        self.send_button.setEnabled(not read_only and (cancel_mode or state.can_submit))
-        self.user_entry.setReadOnly(read_only)
+        self.send_button.setEnabled(not state.composer_locked and (cancel_mode or state.can_submit))
+        self.user_entry.setReadOnly(state.composer_locked)
         self._render_microphone(state)
+        if (not state.read_only and self._actions.enter_sandbox_view is not None
+                and (old.read_only or old.hardcore_active != state.hardcore_active)):
+            self._actions.enter_sandbox_view()
 
     def _retranslate_hardcore(self) -> None:
         if self.read_only:
@@ -323,7 +335,7 @@ class ChatPanel(QWidget):
         return QIcon(pixmap)
 
     def _on_send_button_clicked(self) -> None:
-        if self.read_only:
+        if self._state.composer_locked:
             return
         if self._state.active_generation_count > 0:
             self._actions.cancel_active_generations()

@@ -203,6 +203,12 @@ class UnitySessions:
                 raise StateUnavailable("Desktop Sandbox session or character history changed")
             yield SessionTimeline(self.runtime.repository, scope.branch_id)
 
+    def desktop_sandbox_history(self, scope, *, limit, offset=0):
+        with self.desktop_sandbox_access(scope):
+            queries = self.runtime.history_queries
+            return (queries.count(scope.branch_id, scope.character_id),
+                    queries.page(scope.branch_id, scope.character_id, limit=limit, offset=offset))
+
     def _settle_admission(self):
         with self.runtime.state.bind(self.runtime.state.current_ticket()), self.runtime.state.exclusive():
             if self._ended_session(self.runtime.timeline.branch.session_id):

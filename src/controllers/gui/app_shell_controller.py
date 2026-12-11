@@ -120,23 +120,31 @@ class AppShellController:
             self._presentation.app.detach_backend()
 
     def load_history(self, *, request_id: str = "", character_id: str = "") -> None:
+        if getattr(self._view, "chat_history_only", False) is True:
+            return
         self._event_bus.emit(
             Events.Model.LOAD_HISTORY,
             {
                 "request_id": str(request_id or ""),
                 "character_id": str(character_id or ""),
+                "history_guard": getattr(self._view, "chat_history_guard", None),
             },
         )
 
     def load_more_history(self, *, character_id: str = "") -> None:
+        if getattr(self._view, "chat_history_only", False) is True:
+            return
         self._event_bus.emit(
             Events.Model.LOAD_MORE_HISTORY,
             {
                 "character_id": str(character_id or ""),
+                "history_guard": getattr(self._view, "chat_history_guard", None),
             },
         )
 
     def clear_chat(self) -> None:
+        if self._chat_history_only():
+            return
         self._view.render_chat_cleared()
         self._event_bus.emit(Events.Chat.CLEAR_CHAT)
 
@@ -238,10 +246,13 @@ class AppShellController:
             if getattr(self._view, "user_entry", None) is not None:
                 self._view.user_entry.clear()
             return True
+        route_guard = getattr(self._view, "chat_history_guard", None)
         auto_screen = bool(settings.get("AUTO_ATTACH_IMAGES", False))
         auto_camera = bool(settings.get("ENABLE_CAMERA_CAPTURE", False))
 
         def finish(frames: tuple[list[Any], list[Any]]) -> None:
+            if route_guard != getattr(self._view, "chat_history_guard", None):
+                return
             screen_frames, camera_frames = frames
             self._finish_send_message(
                 user_input=str(user_input or ""),

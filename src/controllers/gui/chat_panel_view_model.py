@@ -104,7 +104,8 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             self._refresh_hardcore_view()
             return
         if isinstance(intent, ChatModeSelected):
-            self._set_hardcore_view(intent.hardcore, self.state.hardcore_active)
+            self._set_hardcore_view(intent.hardcore, self.state.hardcore_active,
+                                    sandbox_selected=not intent.hardcore)
             self._refresh_hardcore_view()
             return
         if isinstance(intent, ChatHardcorePerspectiveSelected):
@@ -131,7 +132,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         if isinstance(intent, ChatHardcoreReplyContextRequested):
             self._open_hardcore_reply_context(intent.ref)
             return
-        if self.state.read_only:
+        if self.state.composer_locked:
             return
         if isinstance(intent, ChatMicrophoneToggled):
             self._toggle_microphone()
@@ -157,7 +158,8 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             self._capture_screen()
 
     def _set_hardcore_view(self, selected: bool, active: bool, *, page: HardcoreTranscriptPage | None = None,
-                           roster=None) -> None:
+                           roster=None, sandbox_selected=None) -> None:
+        sandbox_selected = self.state.sandbox_selected if sandbox_selected is None else bool(sandbox_selected)
         projection = self.state.hardcore_transcript if page is None else page.rows
         cursor = self.state.hardcore_cursor if page is None else page.cursor
         older = self.state.hardcore_older if page is None else page.older
@@ -166,23 +168,27 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         if not (selected or active):
             self._hardcore_revision = None
             projection, choices, owner_id, cursor, older = (), (), "", None, None
-        if (selected, active, projection, choices, owner_id, cursor, older) == (
-            self.state.hardcore_selected, self.state.hardcore_active, self.state.hardcore_transcript,
+        if (selected, active, sandbox_selected, projection, choices, owner_id, cursor, older) == (
+            self.state.hardcore_selected, self.state.hardcore_active, self.state.sandbox_selected, self.state.hardcore_transcript,
             self.state.hardcore_roster, self.state.hardcore_owner, self.state.hardcore_cursor, self.state.hardcore_older,
         ):
             return
-        entering_read_only = (selected or active) and not self.state.read_only
+        entering_read_only = (selected or active) and not self.state.composer_locked
         if entering_read_only:
             self._capture_requested = False
             speech = services().get_optional(SpeechService)
             if speech is not None:
                 speech.release_radio_capture(self._capture_session)
-        self.update_state(hardcore_selected=selected, hardcore_active=active,
+        mode_changed = (selected, active, sandbox_selected) != (
+            self.state.hardcore_selected, self.state.hardcore_active, self.state.sandbox_selected)
+        self.update_state(hardcore_selected=selected, hardcore_active=active, sandbox_selected=sandbox_selected,
+                          mode_revision=self.state.mode_revision + int(mode_changed),
                           hardcore_transcript=projection, hardcore_roster=choices, hardcore_owner=owner_id,
                           hardcore_cursor=cursor, hardcore_older=older)
 
     def _refresh_hardcore_view(self) -> None:
         selected = self.state.hardcore_selected
+        sandbox_selected = self.state.sandbox_selected
         owner_id = self.state.hardcore_owner
         cursor = self.state.hardcore_cursor
         revision = self._hardcore_revision
@@ -197,11 +203,11 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
 
         def applied(result):
             active, new_revision, page, roster = result
-            if (selected, owner_id, cursor) != (
-                self.state.hardcore_selected, self.state.hardcore_owner, self.state.hardcore_cursor,
+            if (selected, sandbox_selected, owner_id, cursor) != (
+                self.state.hardcore_selected, self.state.sandbox_selected, self.state.hardcore_owner, self.state.hardcore_cursor,
             ):
                 return
-            read_only = selected or active
+            read_only = selected or (active and not sandbox_selected)
             if read_only and page is not None:
                 self._hardcore_revision = new_revision
             self._set_hardcore_view(selected, active, page=page, roster=roster)
@@ -418,7 +424,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         )
 
     def _stage_images(self, images: tuple[bytes, ...]) -> None:
-        if self.state.read_only:
+        if self.state.composer_locked:
             return
         normalized = tuple(bytes(item) for item in images if item)
         if not normalized:

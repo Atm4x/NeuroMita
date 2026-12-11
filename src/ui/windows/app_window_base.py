@@ -547,6 +547,8 @@ class AppWindowBase(QMainWindow):
         return True
 
     def load_chat_history(self):
+        if self.chat_history_only:
+            return False
         chat_window = getattr(self, "chat_window", None)
         if chat_window is None:
             self._chat_history_load_pending = True
@@ -582,6 +584,11 @@ class AppWindowBase(QMainWindow):
                 self._history_load_inflight = False
                 self._history_load_request_id = ""
             raise
+
+    def reload_sandbox_history(self):
+        self._voice_autosend_timer.stop()
+        self.render_chat_cleared()
+        return self.load_chat_history()
 
     def _recover_stalled_history_load(self, request_id: str = ""):
         if not self._history_load_inflight:
@@ -639,14 +646,20 @@ class AppWindowBase(QMainWindow):
             )
 
     def _on_history_loaded(self, data: dict):
+        if not self._history_payload_allowed(data):
+            return
         chat_window = getattr(self, "chat_window", None)
         if chat_window is None:
             self._pending_history_payload = dict(data or {})
             return
 
         payload = dict(data or {})
+        if payload.get("sandbox_unavailable") and payload.get("request_id") == self._history_load_request_id:
+            self._recover_stalled_history_load(self._history_load_request_id)
+            self.show_send_error(_("Не удалось подтвердить сессию Песочницы.", "The Sandbox session could not be verified."))
+            return
         response_character_id = str(payload.get("character_id") or "")
-        if response_character_id and not payload.get("_unity_retries_loaded"):
+        if response_character_id and not payload.get("_unity_retries_loaded") and not payload.get("sandbox_scoped"):
             payload["_unity_retries_loaded"] = True
             run_async(
                 self,
@@ -1125,6 +1138,23 @@ class AppWindowBase(QMainWindow):
     def chat_history_only(self) -> bool:
         return self._chat_panel_view is not None and self._chat_panel_view.read_only
 
+    @property
+    def chat_history_guard(self):
+        panel = self._chat_panel_view
+        return panel.history_guard if panel is not None else None
+
+    def _history_payload_allowed(self, payload):
+        if self.chat_history_only:
+            return False
+        guard = self.chat_history_guard
+        if guard and guard[2] and not (payload or {}).get("sandbox_scoped"):
+            return False
+        return "history_guard" not in (payload or {}) or payload["history_guard"] == guard
+
+    def _ambient_chat_events_allowed(self):
+        panel = self._chat_panel_view
+        return panel is None or not (panel.read_only or panel.history_guard[2])
+
     def send_message(
         self,
         system_input: str = "",
@@ -1156,6 +1186,8 @@ class AppWindowBase(QMainWindow):
         return True
 
     def _on_more_history_loaded(self, data: dict):
+        if not self._history_payload_allowed(data):
+            return
         if getattr(self, "chat_window", None) is None:
             return
         messages_to_prepend = data.get("messages", [])
@@ -1473,6 +1505,8 @@ class AppWindowBase(QMainWindow):
             self.user_entry.clear()
 
     def _on_insert_user_input(self, data: dict):
+        if not self._ambient_chat_events_allowed():
+            return
         if not self.user_entry:
             return
 
@@ -1496,6 +1530,8 @@ class AppWindowBase(QMainWindow):
             self._voice_autosend_timer.start()
 
     def _on_voice_autosend_timeout(self):
+        if not self._ambient_chat_events_allowed():
+            return
         if not self.user_entry or not self.user_entry.toPlainText().strip():
             return
         if not self._shell_actions.voice_autosend_ready():
@@ -1799,6 +1835,7 @@ class AppWindowBase(QMainWindow):
     def _render_chat_command(self, command: ChatRenderCommand):
         if not self._chat_render_context.is_bound:
             return False
+        history_guard = self.chat_history_guard
         return message_renderer.insert_message(
             self._chat_render_context,
             command.role,
@@ -1811,6 +1848,7 @@ class AppWindowBase(QMainWindow):
             sample_id=command.sample_id or None,
             context_snapshot_id=command.context_snapshot_id or None,
             delivery_error=command.delivery_error,
+            read_only=bool(history_guard and history_guard[2]),
         )
 
     def _command_from_render_payload(self, data: dict) -> ChatRenderCommand:
@@ -1830,6 +1868,8 @@ class AppWindowBase(QMainWindow):
         )
 
     def _on_render_chat_event_signal(self, data: dict):
+        if not self._ambient_chat_events_allowed():
+            return False
         payload = data if isinstance(data, dict) else {}
         command = self._command_from_render_payload(payload)
         current_character_id = str(self._shell_actions.current_character_id() or "")
@@ -1845,6 +1885,8 @@ class AppWindowBase(QMainWindow):
         return self._render_chat_command(command)
 
     def _on_chat_message_deleted(self, data: dict) -> None:
+        if not self._ambient_chat_events_allowed():
+            return
         message_id = str(data.get("deleted_message_id") or "")
         character_id = str(data.get("character_id") or "")
         self._chat_presentation.forget_message(
@@ -1860,6 +1902,8 @@ class AppWindowBase(QMainWindow):
         self.load_chat_history()
 
     def _on_history_messages_committed(self, data: dict) -> None:
+        if not self._ambient_chat_events_allowed():
+            return
         payload = data if isinstance(data, dict) else {}
         character_ids = payload.get("character_ids") or []
         if not character_ids and payload.get("character_id"):
@@ -1873,6 +1917,8 @@ class AppWindowBase(QMainWindow):
             self.load_chat_history()
 
     def _on_update_chat_signal(self, role, content, insert_at_start, message_time):
+        if not self._ambient_chat_events_allowed():
+            return False
         # Legacy signal path has no stable message identity.  Do not enqueue an
         # unaddressable presentation event before the lazy Sandbox view exists;
         # persisted history will project it when the view is materialized.
@@ -1916,6 +1962,8 @@ class AppWindowBase(QMainWindow):
         )
 
     def _on_prepare_stream_signal(self, data=None):
+        if not self._ambient_chat_events_allowed():
+            return
         payload = data if isinstance(data, dict) else {}
         stream_id = str(payload.get("stream_id") or "default")
         character_id = str(payload.get("character_id") or "")
@@ -1960,6 +2008,8 @@ class AppWindowBase(QMainWindow):
         return result
 
     def _append_stream_chunk_slot(self, data):
+        if not self._ambient_chat_events_allowed():
+            return
         from ui.chat import message_renderer
 
         payload = data if isinstance(data, dict) else {"chunk": data}
@@ -2018,6 +2068,8 @@ class AppWindowBase(QMainWindow):
         return True
 
     def _finish_stream_slot(self, data=None):
+        if not self._ambient_chat_events_allowed():
+            return
         if not self._chat_render_context.is_bound:
             return False
         from ui.chat import message_renderer

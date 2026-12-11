@@ -170,6 +170,7 @@ class MainWindowCoordinator:
                 ),
                 show_image=view.show_chat_image,
                 surface_ready=view.bind_chat_panel,
+                enter_sandbox_view=view.reload_sandbox_history,
             )
             page = factory(
                 view,

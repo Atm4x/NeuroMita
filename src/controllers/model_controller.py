@@ -11,7 +11,7 @@ import re
 import copy
 import threading
 from contextlib import nullcontext
-from core.state_barrier import state_operation
+from core.state_barrier import StateUnavailable, state_operation
 from types import SimpleNamespace
 from typing import Optional, Any
 
@@ -61,7 +61,7 @@ from services.tool_prompt import render_tools_for_prompt
 from services.interim_tool_speech import supports_interim_tool_speech
 from domain.world_character_relations import get_world_context_text
 from domain.conversation_message_ids import ConversationMessageIds
-from domain.timeline.errors import InvalidTimelineOperation
+from domain.timeline.errors import InvalidTimelineOperation, TimelineNotFound
 from services.unity_sessions import HardcoreActorMemory, UnitySessions
 from domain.working_state import working_state_transition
 from services.conversation_timeline import ConversationTimeline
@@ -934,6 +934,7 @@ class ModelController(GenerationService, ModelStateService):
         payload = event.data if isinstance(getattr(event, "data", None), dict) else {}
         request_id = str(payload.get("request_id") or "")
         requested_character_id = str(payload.get("character_id") or "").strip()
+        history_guard = payload.get("history_guard")
 
         self.loaded_messages_offset = 0
         self.total_messages_in_history = 0
@@ -949,7 +950,36 @@ class ModelController(GenerationService, ModelStateService):
         response_base = {
             "request_id": request_id,
             "character_id": character_id,
+            "history_guard": history_guard,
         }
+        self._history_request_id = request_id
+        self._history_guard = history_guard
+        self._history_sandbox_scope = None
+
+        # A retained Hardcore game branch is never the desktop Sandbox
+        # transcript, including when both branches contain the same Mita.
+        sandbox_projection = self._is_desktop_sandbox_history(history_guard)
+        sessions = services().get_optional(UnitySessions)
+        if sandbox_projection or sessions is not None and sessions.active_requires_exact_actor_memory():
+            messages = []
+            unavailable = False
+            try:
+                if not sandbox_projection or sessions is None or not character_id:
+                    raise StateUnavailable("Sandbox history is not available")
+                scope = sessions.desktop_sandbox_scope(character_id)
+                total, page = sessions.desktop_sandbox_history(scope, limit=self.lazy_load_batch_size)
+                messages = self._project_desktop_sandbox_history(page)
+                self._history_sandbox_scope = scope
+                self.total_messages_in_history = total
+                self.loaded_messages_offset = len(messages)
+            except (InvalidTimelineOperation, StateUnavailable, TimelineNotFound):
+                unavailable = True
+            self.event_bus.emit("history_loaded", {
+                **response_base, "sandbox_scoped": sandbox_projection, "sandbox_unavailable": unavailable,
+                "messages": messages, "total_messages": self.total_messages_in_history,
+                "loaded_offset": self.loaded_messages_offset,
+            })
+            return
 
         if not ch:
             self.event_bus.emit("history_loaded", {
@@ -991,12 +1021,34 @@ class ModelController(GenerationService, ModelStateService):
     def _on_load_more_history(self, event: Event):
         """Load an older page for the same character as the active history projection."""
         payload = event.data if isinstance(getattr(event, "data", None), dict) else {}
+        history_guard = payload.get("history_guard")
+        if history_guard != getattr(self, "_history_guard", None):
+            return
         requested_character_id = str(payload.get("character_id") or self._history_character_id or "").strip()
         if self.loaded_messages_offset >= self.total_messages_in_history:
             return
 
         self.loading_more_history = True
         try:
+            scope = getattr(self, "_history_sandbox_scope", None)
+            sessions = services().get_optional(UnitySessions)
+            if self._is_desktop_sandbox_history(history_guard):
+                if scope is None or sessions is None or scope.character_id != requested_character_id:
+                    return
+                try:
+                    _, page = sessions.desktop_sandbox_history(
+                        scope, limit=self.lazy_load_batch_size, offset=self.loaded_messages_offset)
+                except (InvalidTimelineOperation, StateUnavailable, TimelineNotFound):
+                    return
+                self.loaded_messages_offset += len(page)
+                self.event_bus.emit("more_history_loaded", {
+                    "messages": self._project_desktop_sandbox_history(page),
+                    "loaded_offset": self.loaded_messages_offset, "character_id": requested_character_id,
+                    "history_guard": history_guard, "sandbox_scoped": True,
+                })
+                return
+            if sessions is not None and sessions.active_requires_exact_actor_memory():
+                return
             ch = (
                 self._get_character_ref(requested_character_id)
                 if requested_character_id
@@ -1021,6 +1073,7 @@ class ModelController(GenerationService, ModelStateService):
                         "messages": prepared,
                         "loaded_offset": self.loaded_messages_offset,
                         "character_id": character_id,
+                        "history_guard": history_guard,
                     })
                 return
 
@@ -1037,9 +1090,20 @@ class ModelController(GenerationService, ModelStateService):
                     "messages": messages_to_prepend,
                     "loaded_offset": self.loaded_messages_offset,
                     "character_id": character_id,
+                    "history_guard": history_guard,
                 })
         finally:
             self.loading_more_history = False
+
+    @staticmethod
+    def _is_desktop_sandbox_history(guard) -> bool:
+        return isinstance(guard, tuple) and len(guard) == 3 and guard[2] is True
+
+    def _project_desktop_sandbox_history(self, page):
+        timeline = services().get_optional(ConversationTimeline)
+        if timeline is not None:
+            page = timeline.content.materialize(page)
+        return self.ui_projector.project_for_ui(page)
 
     def debug_info(self, character_id: str | None = None) -> str:
         ch = self._get_character_ref(character_id) if character_id else self._get_current_character_ref()
