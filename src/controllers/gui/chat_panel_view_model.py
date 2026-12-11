@@ -10,7 +10,7 @@ from controllers.gui.intent_view_model import IntentViewModel
 from core.events import Events, get_event_bus
 from core.services import services, use
 from managers.prompt_catalogue_manager import list_prompt_sets
-from domain.hardcore_chat import HardcoreReplyRef, HardcoreTranscriptPage
+from domain.hardcore_chat import HARDCORE_CHAT_PAGE_SIZE, HardcoreReplyRef, HardcoreTranscriptPage
 from services.contracts import (
     ApiPresetService,
     CaptureService,
@@ -113,8 +113,11 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             if (self.state.read_only and self.state.hardcore_owner != owner_id
                     and (not owner_id or owner_id in dict(self.state.hardcore_roster))):
                 self._hardcore_revision = None
-                self.update_state(hardcore_owner=owner_id, hardcore_transcript=(),
-                                  hardcore_cursor=None, hardcore_older=None)
+                self.update_state(
+                    hardcore_owner=owner_id, hardcore_transcript=(), hardcore_projection_id="",
+                    hardcore_cursor=None, hardcore_older=None, hardcore_loading_older=False,
+                    hardcore_navigation_revision=self.state.hardcore_navigation_revision + 1,
+                )
                 self._refresh_hardcore_view()
             return
         if isinstance(intent, ChatHardcorePageRequested):
@@ -122,8 +125,13 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
                 return
             cursor = self.state.hardcore_older if intent.older else None
             if cursor != self.state.hardcore_cursor:
-                self._hardcore_revision = None
-                self.update_state(hardcore_cursor=cursor, hardcore_older=None, hardcore_transcript=())
+                if not intent.older:
+                    self._hardcore_revision = None
+                self.update_state(
+                    hardcore_cursor=cursor, hardcore_older=None, hardcore_loading_older=intent.older,
+                    hardcore_transcript=self.state.hardcore_transcript if intent.older else (),
+                    hardcore_navigation_revision=self.state.hardcore_navigation_revision + 1,
+                )
                 self._refresh_hardcore_view()
             return
         if isinstance(intent, ChatRefreshHardcore):
@@ -164,19 +172,24 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             self._capture_screen()
 
     def _set_hardcore_view(self, selected: bool, active: bool, *, page: HardcoreTranscriptPage | None = None,
-                           roster=None, sandbox_selected=None) -> None:
+                           roster=None, sandbox_selected=None, projection_id=None) -> None:
         sandbox_selected = self.state.sandbox_selected if sandbox_selected is None else bool(sandbox_selected)
         projection = self.state.hardcore_transcript if page is None else page.rows
         cursor = self.state.hardcore_cursor if page is None else page.cursor
         older = self.state.hardcore_older if page is None else page.older
         choices = self.state.hardcore_roster if roster is None else roster
         owner_id = self.state.hardcore_owner
-        if not (selected or active):
+        projection_id = self.state.hardcore_projection_id if projection_id is None else projection_id
+        loading_older = self.state.hardcore_loading_older and page is None
+        read_only = selected or (active and not sandbox_selected)
+        if not read_only:
             self._hardcore_revision = None
             projection, choices, owner_id, cursor, older = (), (), "", None, None
-        if (selected, active, sandbox_selected, projection, choices, owner_id, cursor, older) == (
+            projection_id, loading_older = "", False
+        if (selected, active, sandbox_selected, projection, choices, owner_id, cursor, older, projection_id, loading_older) == (
             self.state.hardcore_selected, self.state.hardcore_active, self.state.sandbox_selected, self.state.hardcore_transcript,
             self.state.hardcore_roster, self.state.hardcore_owner, self.state.hardcore_cursor, self.state.hardcore_older,
+            self.state.hardcore_projection_id, self.state.hardcore_loading_older,
         ):
             return
         entering_read_only = (selected or active) and not self.state.composer_locked
@@ -190,7 +203,8 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         self.update_state(hardcore_selected=selected, hardcore_active=active, sandbox_selected=sandbox_selected,
                           mode_revision=self.state.mode_revision + int(mode_changed),
                           hardcore_transcript=projection, hardcore_roster=choices, hardcore_owner=owner_id,
-                          hardcore_cursor=cursor, hardcore_older=older)
+                          hardcore_cursor=cursor, hardcore_older=older, hardcore_projection_id=projection_id,
+                          hardcore_loading_older=loading_older)
 
     def _refresh_hardcore_view(self) -> None:
         selected = self.state.hardcore_selected
@@ -198,6 +212,8 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         mode_revision = self.state.mode_revision
         owner_id = self.state.hardcore_owner
         cursor = self.state.hardcore_cursor
+        navigation_revision = self.state.hardcore_navigation_revision
+        loading_older = self.state.hardcore_loading_older
         revision = self._hardcore_revision
 
         def worker():
@@ -205,14 +221,16 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             if sessions is None:
                 return False, None, HardcoreTranscriptPage(), ()
             return sessions.desktop_hardcore_view(
-                transcript=selected, known_revision=revision, actor_owner=owner_id, cursor=cursor,
+                transcript=selected, known_revision=None if loading_older else revision,
+                actor_owner=owner_id, cursor=cursor,
             )
 
         def applied(result):
             active, new_revision, page, roster = result
-            if (mode_revision, selected, sandbox_selected, owner_id, cursor) != (
+            if (mode_revision, selected, sandbox_selected, owner_id, cursor, navigation_revision, loading_older) != (
                 self.state.mode_revision, self.state.hardcore_selected, self.state.sandbox_selected,
-                self.state.hardcore_owner, self.state.hardcore_cursor,
+                self.state.hardcore_owner, self.state.hardcore_cursor, self.state.hardcore_navigation_revision,
+                self.state.hardcore_loading_older,
             ):
                 return
             read_only = selected or (active and not sandbox_selected)
@@ -221,15 +239,30 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
                 if (sessions is not None
                         and not sessions.desktop_hardcore_revision_current(new_revision, transcript=selected)):
                     return
+            projection_id = None
             if read_only and page is not None:
+                # A cursor can be invalidated by an entirely different run/epoch.
+                # Merge only exact slices read from the same authorized snapshot.
+                if (loading_older and page.cursor == cursor and revision and new_revision
+                        and revision[:3] == new_revision[:3]):
+                    rows = {row.sequence: row for row in self.state.hardcore_transcript}
+                    rows.update((row.sequence, row) for row in page.rows)
+                    page = HardcoreTranscriptPage(
+                        tuple(rows[key] for key in sorted(rows)[:2 * HARDCORE_CHAT_PAGE_SIZE]),
+                        page.cursor, page.older,
+                    )
                 self._hardcore_revision = new_revision
-            self._set_hardcore_view(selected, active, page=page, roster=roster)
+                projection_id = new_revision[0] if new_revision else ""
+            self._set_hardcore_view(selected, active, page=page, roster=roster, projection_id=projection_id)
             # If a run or actor epoch changed, the former exact owner ceased
             # to exist. Do not retain or relabel its rows in the new view.
             if read_only and owner_id and owner_id not in dict(roster):
                 self._hardcore_revision = None
-                self.update_state(hardcore_owner="", hardcore_transcript=(),
-                                  hardcore_cursor=None, hardcore_older=None)
+                self.update_state(
+                    hardcore_owner="", hardcore_transcript=(), hardcore_projection_id="",
+                    hardcore_cursor=None, hardcore_older=None, hardcore_loading_older=False,
+                    hardcore_navigation_revision=self.state.hardcore_navigation_revision + 1,
+                )
                 self._refresh_hardcore_view()
 
         self.run_coalesced("desktop-hardcore-view", worker, applied)
@@ -237,9 +270,11 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
     def _open_hardcore_reply_context(self, ref: HardcoreReplyRef) -> None:
         selected, owner = self.state.hardcore_selected, self.state.hardcore_owner
         mode_revision = self.state.mode_revision
+        navigation_revision = self.state.hardcore_navigation_revision
 
         def still_visible():
             return (self.state.read_only and self.state.mode_revision == mode_revision
+                    and self.state.hardcore_navigation_revision == navigation_revision
                     and self.state.hardcore_selected == selected
                     and self.state.hardcore_owner == owner
                     and any(row.reply == ref for row in self.state.hardcore_transcript))

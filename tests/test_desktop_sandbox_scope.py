@@ -515,3 +515,112 @@ def test_qt_menu_adds_only_scoped_edits_to_sandbox_message_card(qt_app):
     actions_added = permitted - sealed
     assert actions_added in ({"Edit", "Delete"}, {"Редактировать", "Удалить"})
     assert qt_app is not None
+
+
+def test_hardcore_lazy_history_reads_exact_bounded_pages_and_rejects_stale_same_owner(monkeypatch, sessions, qt_app):
+    from unittest.mock import Mock, patch
+
+    from controllers.gui import chat_panel_view_model as panel_vm
+    from domain.hardcore_chat import HARDCORE_CHAT_PAGE_SIZE
+    from ui.widgets.chat_panel_presentation import (ChatHardcorePageRequested, ChatHardcorePerspectiveSelected,
+                                                     ChatModeSelected, ChatRefreshHardcore)
+
+    runtime = sessions.runtime
+    regular = runtime.timeline
+    publish(runtime, "ordinary Sandbox sentinel")
+    run = hardcore(sessions)
+    transition(sessions, run)
+    a = sessions.bind_actor_memory(run.branch.session_id, run.branch_id, "scope_a", "Kind")
+    b = sessions.bind_actor_memory(run.branch.session_id, run.branch_id, "scope_b", "Kind")
+
+    def speak(actor, text):
+        runtime.timeline.publish(
+            EventKind.CHARACTER_MESSAGE, {"content": text}, actor_id=actor.owner_id,
+            observers=(actor.owner_id,), key=text,
+        )
+    for n in range(107):
+        speak(a, f"exact A {n:03}")
+    for n in range(5):
+        speak(b, f"exact B {n:03}")
+
+    settings = Mock()
+    settings.get.side_effect = lambda _, default=None: default
+    binding = SimpleNamespace(get_optional=lambda cls: sessions if cls is UnitySessions else None)
+    monkeypatch.setattr(panel_vm, "use", lambda *_: settings)
+    monkeypatch.setattr(panel_vm, "services", lambda: binding)
+    model = panel_vm.ChatPanelViewModel(host=None, backend_ready=lambda: True)
+    model._capture_timer.stop()
+    immediate = lambda _, worker, apply: apply(worker())
+    model.run_coalesced = immediate
+    texts = lambda: [row.content for row in model.state.hardcore_transcript]
+    try:
+        with patch.object(runtime.history_queries, "messages", side_effect=AssertionError("Unbounded read forbidden")):
+            model.dispatch(ChatModeSelected(True))
+            model.dispatch(ChatHardcorePerspectiveSelected(a.owner_id))
+            assert model.state.read_only and model.state.composer_locked
+            assert texts() == [f"exact A {n:03}" for n in range(57, 107)]
+            jobs = []
+            model.run_coalesced = lambda _, worker, apply: jobs.append((worker, apply))
+            model.dispatch(ChatHardcorePageRequested(older=True))
+            model.dispatch(ChatHardcorePageRequested(older=True))
+            assert len(jobs) == 1 and model.state.hardcore_loading_older
+            assert len(texts()) == HARDCORE_CHAT_PAGE_SIZE  # do not blank the current view
+            worker, apply = jobs.pop()
+            fetched = worker()
+            apply(fetched)
+            assert texts() == [f"exact A {n:03}" for n in range(7, 107)]
+            apply(fetched)
+            assert len(set(texts())) == 2 * HARDCORE_CHAT_PAGE_SIZE
+            model.run_coalesced = immediate
+            model.dispatch(ChatRefreshHardcore())
+            assert texts() == [f"exact A {n:03}" for n in range(7, 107)]
+            model.dispatch(ChatHardcorePageRequested(older=True))
+            assert texts() == [f"exact A {n:03}" for n in range(100)]
+            assert model.state.hardcore_older is None
+            model.dispatch(ChatHardcorePageRequested(older=False))
+            assert texts() == [f"exact A {n:03}" for n in range(57, 107)]
+
+            # Save a fresh initial callback with cut-through scope A. B and back
+            # to equal-valued A used to let such callbacks survive by owner equality.
+            model.run_coalesced = lambda _, worker, apply: jobs.append((worker, apply))
+            model.dispatch(ChatRefreshHardcore())
+            callback = jobs.pop()[1]
+            old_result = sessions.desktop_hardcore_view(transcript=True, actor_owner=a.owner_id)
+            active, rev, old_page, roster = old_result
+            from domain.hardcore_chat import HardcoreTranscriptPage
+            old_page = HardcoreTranscriptPage(old_page.rows[:1], old_page.cursor, old_page.older)
+            model.run_coalesced = immediate
+            model.dispatch(ChatHardcorePerspectiveSelected(b.owner_id))
+            assert texts() == [f"exact B {n:03}" for n in range(5)]
+            model.dispatch(ChatHardcorePerspectiveSelected(a.owner_id))
+            callback((active, rev, old_page, roster))
+            assert texts() == [f"exact A {n:03}" for n in range(57, 107)]
+
+            # A user starts paging, opens Sandbox, and returns to Hardcore.
+            model.run_coalesced = lambda _, worker, apply: jobs.append((worker, apply))
+            model.dispatch(ChatHardcorePageRequested(older=True))
+            late_worker, late_apply = jobs.pop()
+            frozen = late_worker()
+            model.run_coalesced = immediate
+            model.dispatch(ChatModeSelected(False))
+            assert not model.state.read_only and not texts()
+            assert runtime.selection.branch_id == run.branch_id
+            model.dispatch(ChatModeSelected(True))
+            assert model.state.read_only
+            before = texts()
+            late_apply(frozen)
+            assert texts() == before and not model.state.hardcore_loading_older
+
+            # A cleared/replaced run gets a new exact owner even for the same
+            # template/actor name; prior branch rows must not merge with it.
+            sessions.store.close_hardcore(run.branch.session_id, runtime.workspace_name, "test-replace")
+            next_run = hardcore(sessions)
+            transition(sessions, next_run)
+            replacement = sessions.bind_actor_memory(next_run.branch.session_id, next_run.branch_id, "scope_a", "Kind")
+            speak(replacement, "new run only")
+            model.dispatch(ChatRefreshHardcore())
+            late_apply(frozen)
+            assert texts() == ["new run only"] and model.state.hardcore_projection_id == next_run.branch_id
+            assert runtime.repository.find_message(regular.branch_id, "same-id").payload.to_dict()["content"] == "ordinary Sandbox sentinel"
+    finally:
+        model.close()

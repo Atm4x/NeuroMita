@@ -32,6 +32,9 @@ class ChatPanelState:
     hardcore_roster: tuple[tuple[str, str], ...] = ()
     hardcore_owner: str = ""
     hardcore_cursor: HardcoreTranscriptCursor | None = None
+    hardcore_loading_older: bool = False
+    hardcore_navigation_revision: int = 0
+    hardcore_projection_id: str = ""
     hardcore_older: HardcoreTranscriptCursor | None = None
     chat_font_size: int = 12
     chat_max_bubble_width: int = 600

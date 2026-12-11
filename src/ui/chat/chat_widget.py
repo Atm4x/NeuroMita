@@ -140,6 +140,7 @@ class ChatWidget(QFrame):
 
         # Track whether user was at bottom before adding content
         self._auto_scroll = True
+        self._jump_to_latest = None
         self._scroll.verticalScrollBar().valueChanged.connect(self._on_scroll)
         self._scroll.verticalScrollBar().rangeChanged.connect(self._on_range_changed)
 
@@ -189,7 +190,10 @@ class ChatWidget(QFrame):
     def add_message_widget(self, widget: QWidget, at_start: bool = False):
         """Insert a message widget into the chat. Appends at end by default."""
         if at_start:
-            self._layout.insertWidget(0, widget)
+            # Keep the layout's existing stretch outside the transcript, not
+            # between the prepended rows and the previously visible messages.
+            first = self._layout.indexOf(self._messages[0]) if self._messages else self._layout.count() - 1
+            self._layout.insertWidget(first, widget)
             self._messages.insert(0, widget)
         else:
             # Insert before typing bar (last item in layout)
@@ -204,7 +208,7 @@ class ChatWidget(QFrame):
             old.deleteLater()
 
         if self._auto_scroll and not at_start:
-            QTimer.singleShot(10, self.scroll_to_bottom)
+            QTimer.singleShot(10, self._follow_bottom)
 
     def set_message_voicing(self, message_id, on: bool = True):
         """Показать индикатор «озвучивается» на конкретном пузыре (по message_id)
@@ -330,12 +334,44 @@ class ChatWidget(QFrame):
 
     def _on_range_changed(self):
         if self._auto_scroll:
-            QTimer.singleShot(5, self.scroll_to_bottom)
+            QTimer.singleShot(5, self._follow_bottom)
+
+    def _follow_bottom(self):
+        if self._auto_scroll:
+            self.scroll_to_bottom()
+
+    def hold_scroll_position(self):
+        self._auto_scroll = False
+
+    def scroll_anchor(self):
+        value = self.verticalScrollBar().value()
+        return next(((w, w.y() - value) for w in self._messages if w.y() + w.height() > value), None)
+
+    def restore_scroll_anchor(self, anchor):
+        if anchor is not None:
+            widget, offset = anchor
+            if widget in self._messages:
+                self._layout.activate()
+                self.verticalScrollBar().setValue(widget.y() - offset)
+                return True
+        return False
+
+    def set_jump_to_latest(self, callback):
+        visibility_changed = (callback is None) != (self._jump_to_latest is None)
+        self._jump_to_latest = callback
+        if visibility_changed:
+            self._update_scroll_button()
+
+    def _on_scroll_button(self):
+        if self._jump_to_latest is not None:
+            self._jump_to_latest()
+        else:
+            self.scroll_to_bottom()
 
     def _update_scroll_button(self):
         bar = self._scroll.verticalScrollBar()
         at_bottom = bar.value() >= bar.maximum() - 20
-        if at_bottom:
+        if at_bottom and self._jump_to_latest is None:
             self._fade_button(0.0)
         else:
             self._scroll_btn.show()
@@ -417,5 +453,5 @@ class ChatWidget(QFrame):
         anim.setDuration(250)
         btn._opacity_anim = anim
         btn.hide()
-        btn.clicked.connect(self.scroll_to_bottom)
+        btn.clicked.connect(self._on_scroll_button)
         return btn

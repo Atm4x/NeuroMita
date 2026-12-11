@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
+    QAbstractSlider,
     QSizePolicy,
     QTextEdit,
     QVBoxLayout,
@@ -139,10 +140,8 @@ class ChatPanel(QWidget):
             self._hardcore_chat.setVisible(read_only)
             self._hardcore_perspective.setVisible(read_only and bool(state.hardcore_roster))
             self._read_only_notice.setVisible(read_only)
-            self._hardcore_older_button.setVisible(read_only and state.hardcore_older is not None)
-            self._hardcore_latest_button.setVisible(read_only and state.hardcore_cursor is not None)
-            self._hardcore_page_actions.setVisible(
-                read_only and (state.hardcore_cursor is not None or state.hardcore_older is not None)
+            self._hardcore_chat.set_jump_to_latest(
+                self._show_latest_hardcore if read_only and state.hardcore_cursor is not None else None
             )
             if read_only:
                 self._conversation_title_label.setText(_("Диалог в хардкоре", "Hardcore conversation"))
@@ -151,8 +150,11 @@ class ChatPanel(QWidget):
                 self._render_hardcore_messages(state)
             elif self._shown_hardcore_rows:
                 self._hardcore_scroll_timer.stop()
+                self._hardcore_scroll_restore = None, False, 0, None
                 self._hardcore_chat.clear_messages()
                 self._shown_hardcore_rows = ()
+                self._hardcore_scroll_scope = None
+                self._last_older_request = None
         sandbox_history = state.hardcore_active and not state.read_only
         self.composer_warning_label.setText(
             state.warning
@@ -195,6 +197,42 @@ class ChatPanel(QWidget):
             str(self._hardcore_perspective.current_value() or "")
         ))
 
+    def _show_latest_hardcore(self) -> None:
+        self._view_model.dispatch(ChatHardcorePageRequested(older=False))
+
+    def _request_older_at_top(self, position: int) -> bool:
+        state = self._state
+        if (not state.read_only or not state.hardcore_transcript or state.hardcore_loading_older
+                or state.hardcore_older is None or position > 36):
+            return False
+        key = (state.mode_revision, state.hardcore_navigation_revision, state.hardcore_older)
+        if self._last_older_request == key:
+            return False
+        self._last_older_request = key
+        self._view_model.dispatch(ChatHardcorePageRequested(older=True))
+        return True
+
+    def _release_hardcore_anchor(self) -> None:
+        if self._hardcore_scroll_restore[3] is not None:
+            self._hardcore_scroll_timer.stop()
+            self._hardcore_scroll_restore = None, False, 0, None
+
+    def _hardcore_layout_changed(self, *_range) -> None:
+        if self._hardcore_scroll_restore[3] is not None:
+            # The scroll area's content/range can settle a frame after adding
+            # wrapping bubbles. Reapply the same anchor until real user input.
+            self._hardcore_scroll_timer.start(0)
+
+    def _hardcore_scroll_action(self, action: int) -> None:
+        self._release_hardcore_anchor()
+        bar = self._hardcore_chat.verticalScrollBar()
+        slider_action = QAbstractSlider.SliderAction
+        if action in (slider_action.SliderSingleStepSub.value, slider_action.SliderPageStepSub.value,
+                      slider_action.SliderToMinimum.value) or (
+            action == slider_action.SliderMove.value and bar.sliderPosition() <= bar.value()
+        ):
+            self._request_older_at_top(bar.sliderPosition())
+
     def _render_hardcore_messages(self, state: ChatPanelState) -> None:
         chat = self._hardcore_chat
         messages = state.hardcore_transcript
@@ -203,28 +241,45 @@ class ChatPanel(QWidget):
             str(_("Вы", "You")),
         )
         old = self._shown_hardcore_rows
-        restyle = self._hardcore_presentation != presentation
+        scope = (state.mode_revision, state.hardcore_owner, state.hardcore_projection_id)
+        scope_changed = self._hardcore_scroll_scope != scope
+        self._hardcore_scroll_scope = scope
+        restyle = scope_changed or self._hardcore_presentation != presentation
         if messages == old and not restyle:
             return
 
         bar = chat.verticalScrollBar()
         follow_end = not old or bar.value() >= bar.maximum() - 20
         old_position = bar.value()
-        # A regular poll appends messages or slides the visible page. Keep
-        # surviving widgets (including text selections) in either case.
-        start = 0
-        if not restyle and old and messages:
-            try:
+        anchor = None
+        prepend = False
+        additions = messages
+        # Prepend the older slice without moving the message being read. The
+        # tail outside our two-page window may be dropped, not the top anchor.
+        if not restyle and old and messages and old[0] in messages[1:]:
+            offset = messages.index(old[0])
+            common = min(len(old), len(messages) - offset)
+            if old[:common] == messages[offset:] and common:
+                anchor = chat.scroll_anchor()
+                follow_end = False
+                chat.hold_scroll_position()
+                chat.remove_last_n_widgets(len(old) - common)
+                additions = reversed(messages[:offset])
+                prepend = True
+        if not prepend:
+            # Regular polling appends or slides the current page; keep widgets
+            # that survive an authoritative refresh, including selections.
+            start = 0
+            if not restyle and old and messages and messages[0] in old:
                 offset = old.index(messages[0])
-            except ValueError:
-                offset = len(old)
-            common = len(old) - offset
-            if common and old[offset:] == messages[:common]:
-                chat.remove_first_n_widgets(offset)
-                start = common
-        if not start:
-            chat.clear_messages()
-        for _sequence, when, speaker, content, reply in messages[start:]:
+                common = len(old) - offset
+                if old[offset:] == messages[:common]:
+                    chat.remove_first_n_widgets(offset)
+                    start = common
+            if not start:
+                chat.clear_messages()
+            additions = messages[start:]
+        for _sequence, when, speaker, content, reply in additions:
             is_player = speaker == "Player"
             bubble = MessageWidget(
                 role="user" if is_player else "assistant",
@@ -240,21 +295,23 @@ class ChatPanel(QWidget):
                 ) if reply is not None else None,
                 parent=chat.get_layout_parent(),
             )
-            chat.add_message_widget(bubble)
+            chat.add_message_widget(bubble, at_start=prepend)
         self._shown_hardcore_rows = messages
         self._hardcore_presentation = presentation
         # Layout may change the scrollbar range asynchronously.
-        self._hardcore_scroll_restore = follow_end, old_position
+        self._hardcore_scroll_restore = scope, scope_changed or follow_end, old_position, anchor
         self._hardcore_scroll_timer.start(0)
 
     def _restore_hardcore_scroll(self) -> None:
         if not self.read_only:
             return
-        follow_end, old_position = self._hardcore_scroll_restore
+        scope, follow_end, old_position, anchor = self._hardcore_scroll_restore
+        if scope != self._hardcore_scroll_scope:
+            return
         chat = self._hardcore_chat
         if follow_end:
             chat.scroll_to_bottom()
-        else:
+        elif not chat.restore_scroll_anchor(anchor):
             chat.verticalScrollBar().setValue(old_position)
 
     def _render_microphone(self, state: ChatPanelState) -> None:
@@ -406,6 +463,15 @@ class ChatPanel(QWidget):
     def eventFilter(self, obj, event):
         chat_window = getattr(self, "chat_window", None)
         user_entry = getattr(self, "user_entry", None)
+        hardcore_chat = getattr(self, "_hardcore_chat", None)
+        if hardcore_chat is not None:
+            if obj == hardcore_chat.get_layout_parent() and event.type() == QEvent.Type.LayoutRequest:
+                self._hardcore_layout_changed()
+            elif obj == hardcore_chat.viewport() and event.type() == QEvent.Type.Wheel:
+                self._release_hardcore_anchor()
+                if ((event.angleDelta().y() > 0 or event.pixelDelta().y() > 0)
+                        and self._request_older_at_top(hardcore_chat.verticalScrollBar().value())):
+                    return True  # Do not also trigger the scrollbar action for this gesture.
         if (
             chat_window is not None
             and obj == chat_window.viewport()
@@ -766,28 +832,21 @@ class ChatPanel(QWidget):
 
         # Keep the two timeline projections physically separate: live Sandbox
         # callbacks stay bound to chat_window and cannot write into Hardcore.
-        self._hardcore_chat = ChatWidget(max_messages=HARDCORE_CHAT_PAGE_SIZE)
+        self._hardcore_chat = ChatWidget(max_messages=2 * HARDCORE_CHAT_PAGE_SIZE)
         self._hardcore_chat.setObjectName("ChatHardcoreConversation")
         self._shown_hardcore_rows = ()
         self._hardcore_presentation = None
-        self._hardcore_scroll_restore = True, 0
+        self._hardcore_scroll_scope = None
+        self._last_older_request = None
+        self._hardcore_scroll_restore = None, True, 0, None
         self._hardcore_scroll_timer = QTimer(self)
         self._hardcore_scroll_timer.setSingleShot(True)
         self._hardcore_scroll_timer.timeout.connect(self._restore_hardcore_scroll)
+        self._hardcore_chat.viewport().installEventFilter(self)
+        self._hardcore_chat.get_layout_parent().installEventFilter(self)
+        self._hardcore_chat.verticalScrollBar().actionTriggered.connect(self._hardcore_scroll_action)
+        self._hardcore_chat.verticalScrollBar().rangeChanged.connect(self._hardcore_layout_changed)
         layout.addWidget(self._hardcore_chat, 1)
-        self._hardcore_page_actions = QWidget()
-        page_actions = QHBoxLayout(self._hardcore_page_actions)
-        page_actions.setContentsMargins(0, 0, 0, 0)
-        self._hardcore_older_button = tr_set(QPushButton(), "Более ранние", "Older messages", "setText")
-        self._hardcore_latest_button = tr_set(QPushButton(), "К последним", "Latest messages", "setText")
-        for button, older in ((self._hardcore_older_button, True), (self._hardcore_latest_button, False)):
-            button.setObjectName("ChatStripGhostButton")
-            button.clicked.connect(
-                lambda _checked=False, older=older: self._view_model.dispatch(ChatHardcorePageRequested(older))
-            )
-            page_actions.addWidget(button)
-        page_actions.addStretch()
-        layout.addWidget(self._hardcore_page_actions)
         self._read_only_notice = tr_set(QLabel(), "Только просмотр. Писать можно в игре.",
                                         "Read only. Send messages in the game.", "setText")
         self._read_only_notice.setObjectName("ChatStripSourceBadge")

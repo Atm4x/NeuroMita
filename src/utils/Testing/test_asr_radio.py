@@ -438,32 +438,102 @@ def test_hardcore_poll_reuses_bubbles_but_never_leaves_removed_messages(app):
     panel.close()
 
 
-def test_hardcore_page_navigation_is_read_only_and_limited_to_current_mode(app):
+def test_hardcore_scroll_loads_once_and_preserves_the_visible_anchor(app):
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QAbstractSlider, QPushButton
     from domain.hardcore_chat import HardcoreTranscriptCursor
     from ui.widgets.chat_panel_presentation import ChatHardcorePageRequested
 
     vm = ComposerViewModel()
     actions = ChatPanelActions(*(Mock() for _ in range(7)))
     panel = ChatPanel(None, vm, actions)
+    panel.setFixedSize(620, 420)
     panel.show()
     cursor = HardcoreTranscriptCursor("session", "branch", ("actor",), 42)
-    panel.render(replace(vm.state, hardcore_selected=True, hardcore_older=cursor))
+    rows = tuple(HardcoreTranscriptRow(i, "", "Kind", f"Newest line {i}") for i in range(42, 62))
+    state = replace(vm.state, hardcore_selected=True, hardcore_projection_id="branch",
+                    hardcore_transcript=rows, hardcore_older=cursor)
+    panel.render(state)
     app.processEvents()
-    assert panel._hardcore_older_button.isVisible()
-    assert panel._hardcore_latest_button.isHidden()
-    panel._hardcore_older_button.click()
-    assert vm.dispatch.call_args.args[0] == ChatHardcorePageRequested(older=True)
-    panel.render(replace(vm.state, hardcore_selected=True, hardcore_cursor=cursor))
-    assert panel._hardcore_older_button.isHidden()
-    assert panel._hardcore_latest_button.isVisible()
-    panel._hardcore_latest_button.click()
+    chat = panel._hardcore_chat
+    assert all(button.text() not in ("Older messages", "More recent messages", "Latest messages",
+                                    "Более ранние", "К последним") for button in panel.findChildren(QPushButton))
+    bar = chat.verticalScrollBar()
+    QTest.qWait(60)
+    assert bar.maximum() > 100
+    vm.dispatch.reset_mock()
+    bar.setValue(0)  # layout/programmatic changes must not page
+    assert not vm.dispatch.called
+    bar.triggerAction(QAbstractSlider.SliderAction.SliderToMinimum)
+    bar.triggerAction(QAbstractSlider.SliderAction.SliderSingleStepSub)
+    vm.dispatch.assert_called_once_with(ChatHardcorePageRequested(older=True))
+    original_anchor, original_offset = chat.scroll_anchor()
+
+    pending = replace(state, hardcore_cursor=cursor, hardcore_loading_older=True,
+                      hardcore_older=None, hardcore_navigation_revision=1)
+    panel.render(pending)
+    first_widget = chat._messages[0]
+    older_rows = tuple(HardcoreTranscriptRow(i, "", "Kind", f"Older line {i}") for i in range(27, 42))
+    panel.render(replace(pending, hardcore_loading_older=False, hardcore_transcript=older_rows + rows))
+    app.processEvents()
+    app.processEvents()
+    QTest.qWait(60)
+    assert original_anchor in chat._messages and chat._messages[len(older_rows)] is first_widget
+    assert bar.value() > 100
+    assert original_anchor.y() - bar.value() == original_offset
+    assert panel._composer.isHidden()
+    assert chat._scroll_btn.isVisible()
+    chat._scroll_btn.click()
     assert vm.dispatch.call_args.args[0] == ChatHardcorePageRequested(older=False)
     panel.render(vm.state)
-    assert panel._hardcore_page_actions.isHidden()
+    bar.triggerAction(QAbstractSlider.SliderAction.SliderToMinimum)
+    assert vm.dispatch.call_count == 2  # hidden/read-only mode no longer sought an older page
     actions.send_message.assert_not_called()
     actions.clear_chat.assert_not_called()
     panel.close()
 
+
+def test_hardcore_empty_and_short_transcripts_never_refill_themselves(app):
+    from PyQt6.QtCore import QPoint, QPointF, Qt
+    from PyQt6.QtGui import QWheelEvent
+    from PyQt6.QtWidgets import QAbstractSlider
+    from domain.hardcore_chat import HardcoreTranscriptCursor
+    from ui.widgets.chat_panel_presentation import ChatHardcorePageRequested
+
+    vm = ComposerViewModel()
+    panel = ChatPanel(None, vm, ChatPanelActions(*(Mock() for _ in range(7))))
+    panel.resize(620, 520)
+    panel.show()
+    cursor = HardcoreTranscriptCursor("session", "branch", ("actor",), 10)
+    state = replace(vm.state, hardcore_selected=True, hardcore_projection_id="branch", hardcore_older=cursor)
+    panel.render(state)
+    app.processEvents()
+    vm.dispatch.reset_mock()
+    bar = panel._hardcore_chat.verticalScrollBar()
+    bar.triggerAction(QAbstractSlider.SliderAction.SliderToMinimum)
+    assert not vm.dispatch.called
+
+    short = replace(state, hardcore_transcript=(HardcoreTranscriptRow(10, "", "Kind", "Only one displayed"),))
+    for _ in range(4):
+        panel.render(short)
+        app.processEvents()
+    assert bar.maximum() == 0 and not vm.dispatch.called
+
+    def wheel_up():
+        wheel = QWheelEvent(QPointF(30, 30), QPointF(30, 30), QPoint(), QPoint(0, 120),
+                            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                            Qt.ScrollPhase.ScrollUpdate, False)
+        app.sendEvent(panel._hardcore_chat.viewport(), wheel)
+
+    wheel_up()
+    vm.dispatch.assert_called_once_with(ChatHardcorePageRequested(older=True))
+    for _ in range(4):
+        panel.render(short)
+        wheel_up()
+        bar.triggerAction(QAbstractSlider.SliderAction.SliderToMinimum)
+        app.processEvents()
+    assert vm.dispatch.call_count == 1
+    panel.close()
 
 def test_hardcore_response_only_dialog_has_no_prompt_or_raw_dump(app):
     from ui.dialogs.context_viewer_dialog import ContextViewerDialog
