@@ -826,6 +826,26 @@ class UnitySessionTests(unittest.TestCase):
         self.call("commit", operation_id="fork")
         with self.assertRaises(TimelineConflict): self.call("abort", operation_id="fork")
 
+    def test_hardcore_reconnect_skips_unchanged_python_state_but_restores_changes(self):
+        self.prepare_hardcore("iron-start")
+        self.finish("iron-start")
+        with patch.object(self.cell, "apply", wraps=self.cell.apply) as apply:
+            prepared = self.prepare("iron-save")
+            self.finish("iron-save")
+            values = dict(expected_branch_id=self.runtime.selection.branch_id,
+                          snapshot=prepared["target"]["snapshot"])
+            self.call("reconnect", operation_id="iron-unchanged", **values)
+            self.finish("iron-unchanged")
+            apply.assert_not_called()
+            self.assertFalse(self.runtime.state.poisoned)
+
+            self.cell.value = "unsaved"
+            self.call("reconnect", operation_id="iron-changed", **values)
+            self.restart()
+            self.finish("iron-changed")
+            apply.assert_called_once()
+            self.assertEqual(self.cell.value, "pristine")
+
     def test_reconnect_restores_python_state_with_the_saved_world(self):
         prepared = self.prepare("save")
         self.finish("save")

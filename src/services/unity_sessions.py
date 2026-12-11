@@ -772,15 +772,15 @@ class UnitySessions:
         branch_id = operation["target_branch_id"]
         if self.runtime.selection.branch_id not in {operation["source_branch_id"], branch_id}:
             raise TimelineConflict("Selection differs from the pending transition")
-        if kind == "checkpoint":
-            self.restoration.resume_branch(branch_id, target["checkpoint_id"])
-        elif self.runtime.selection.branch_id == branch_id and kind != "resume":
+        if kind in {"checkpoint", "resume"}:
+            is_hardcore = self.store.hardcore_policy(operation["target_session_id"]) is not None
+            self.restoration.resume_branch(branch_id, target["checkpoint_id"],
+                                           skip_unchanged=is_hardcore)
+        elif self.runtime.selection.branch_id == branch_id:
             pass  # Python journal recovery already committed this selection.
         elif kind == "fork":
             self.restoration.restore(target["checkpoint_id"], branch_id=branch_id,
                                      checkpoint_branch_id=target["branch_id"])
-        elif kind == "resume":
-            self.restoration.resume_branch(branch_id, target["checkpoint_id"])
         else:
             if kind == "hardcore_new":
                 snapshot = JsonDocument(operation["initial_python"])

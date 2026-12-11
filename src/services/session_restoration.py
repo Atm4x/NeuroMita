@@ -162,7 +162,8 @@ class SessionRestoration:
             self.runtime.state.invalidate()
             self.runtime.state.poison(suspend_reason)
 
-    def resume_branch(self, branch_id: str, checkpoint_id: str) -> JsonDocument:
+    def resume_branch(self, branch_id: str, checkpoint_id: str, *,
+                      skip_unchanged: bool = False) -> JsonDocument:
         if self.runtime.turn is not None:
             raise InvalidTimelineOperation("Branch resume must run outside a model turn")
         with self.runtime.state.exclusive():
@@ -183,7 +184,7 @@ class SessionRestoration:
             if frozenset(desired.to_dict()["presence"]) != target.present():
                 raise InvalidTimelineOperation("Snapshot presence differs from the resumed world")
             source = SessionTimeline(self.runtime.repository, self.runtime.selection.branch_id)
-            return self._transition(source, target, desired, states)
+            return self._transition(source, target, desired, states, skip_unchanged=skip_unchanged)
 
     def restore(self, checkpoint_id: str, *, branch_id: str | None = None,
                 checkpoint_branch_id: str | None = None) -> JsonDocument:
@@ -236,13 +237,15 @@ class SessionRestoration:
             target.append(drafts, expected_head=0, key="initial-presence")
         target.checkpoint(snapshot.to_dict(), key="initial-state", label="Initial session state")
 
-    def _transition(self, source, target, desired, states):
+    def _transition(self, source, target, desired, states, *, skip_unchanged=False):
         operation = None
         failure = None
         try:
             with ExitStack() as stack:
                 self._paused(stack)
                 before = self._capture()
+                if skip_unchanged and source.branch_id == target.branch_id and before == desired:
+                    return desired
                 rollback = self._validate(before)
                 if desired is None:
                     desired, states = before, rollback
