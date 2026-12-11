@@ -140,6 +140,15 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             if not self.state.read_only:
                 self._apply_input(intent.has_text, intent.staged_count)
             return
+        if isinstance(intent, ChatClearStagedRequested):
+            if not self.state.read_only:
+                # Leaving an attachment from the ordinary draft selected
+                # prohibits a text-only scoped send, so the existing clear
+                # action must stay usable in the visible Sandbox.
+                self._bus.emit(Events.Chat.CLEAR_STAGED_IMAGES)
+                self.update_state(staged_count=0, can_send=self._calculate_can_send(self.state.has_text, 0))
+                self.emit_effect(ChatStagedCleared())
+            return
         if self.state.composer_locked:
             return
         if isinstance(intent, ChatOpenHistoryRequested):
@@ -150,11 +159,6 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             return
         if isinstance(intent, ChatStageImageRequested):
             self._stage_images((bytes(intent.image_data),))
-            return
-        if isinstance(intent, ChatClearStagedRequested):
-            self._bus.emit(Events.Chat.CLEAR_STAGED_IMAGES)
-            self.update_state(staged_count=0, can_send=self._calculate_can_send(self.state.has_text, 0))
-            self.emit_effect(ChatStagedCleared())
             return
         if isinstance(intent, ChatCaptureScreenRequested):
             self._capture_screen()

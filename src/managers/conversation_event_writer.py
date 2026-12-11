@@ -575,12 +575,18 @@ class ConversationEventWriter:
                 user_event["timeline_event_id"] = incoming.event_id
             if outgoing is not None:
                 assistant_event["timeline_event_id"] = outgoing.event_id
-        committed, failed = self._fanout_turn(
-            user_event,
-            assistant_event,
-            history_recipients,
-            notices=notices,
-        )
+        if self.timeline is not None and getattr(self.timeline, "has_scoped_runtime", False) is True:
+            # The pinned branch already owns these events. A write to the
+            # character-wide legacy cache can schedule background embeddings
+            # and advance ambient encounter variables outside this scope.
+            committed, failed = (tuple(history_recipients), ()) if outgoing is not None else ((), tuple(history_recipients))
+        else:
+            committed, failed = self._fanout_turn(
+                user_event,
+                assistant_event,
+                history_recipients,
+                notices=notices,
+            )
         return ConversationWriteResult(
             user_message_id=str((user_event or {}).get("message_id") or ""),
             assistant_message_id=str(assistant_event.get("message_id") or ""),

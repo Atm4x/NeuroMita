@@ -72,6 +72,10 @@ class ConversationTimeline:
     def runtime(self) -> SessionTimelineRuntime:
         return self._runtime_scope.get() or self._runtime
 
+    @property
+    def has_scoped_runtime(self) -> bool:
+        return self._runtime_scope.get() is not None
+
     @contextmanager
     def use_runtime(self, runtime: SessionTimelineRuntime):
         if runtime.repository is not self._runtime.repository or runtime.state is not self._runtime.state:

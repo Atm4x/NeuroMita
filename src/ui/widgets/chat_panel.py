@@ -262,7 +262,7 @@ class ChatPanel(QWidget):
         listening = capture.active and capture.permitted
         self.microphone_button.setVisible(capture.enabled)
         self.microphone_button.setEnabled(
-            capture.ready and (not capture.active or state.capture_owned)
+            not state.composer_locked and capture.ready and (not capture.active or state.capture_owned)
         )
         phase = "error" if capture.error else capture.phase
         if capture.error:
@@ -438,7 +438,7 @@ class ChatPanel(QWidget):
                 key == Qt.Key.Key_Insert
                 and modifiers & Qt.KeyboardModifier.ShiftModifier
             )
-            if not self.read_only and paste_shortcut and self._stage_clipboard_image():
+            if not self._state.composer_locked and paste_shortcut and self._stage_clipboard_image():
                 return True
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not (
                 modifiers & Qt.KeyboardModifier.ShiftModifier

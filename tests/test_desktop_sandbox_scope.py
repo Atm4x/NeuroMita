@@ -157,6 +157,32 @@ def test_native_conversation_turn_uses_same_runtime_api_without_switching_unity(
         pytest.fail("A queued turn cannot finish after selection moves")
 
 
+def test_scoped_writer_never_calls_legacy_cache_but_ordinary_writer_still_does(sessions):
+    from unittest.mock import Mock
+    from managers.conversation_event_writer import ConversationEventWriter
+
+    conversation = ConversationTimeline(sessions.runtime)
+    character = SimpleNamespace(char_id="Kind", add_messages_to_history=Mock(return_value=[1, 2]))
+    writer = ConversationEventWriter(lambda _: character, conversation)
+    args = dict(responder_character_id="Kind", sender="Player", participants=(), user_input="native user",
+                image_data=[], origin_message_id=None, assistant_text="native assistant",
+                assistant_target="Player", event_type="chat", task_uid=None)
+    result = writer.write_turn(req_id="unscoped", **args)
+    assert result.history_committed
+    character.add_messages_to_history.assert_called_once()
+    character.add_messages_to_history.reset_mock(side_effect=True, return_value=True)
+    character.add_messages_to_history.side_effect = AssertionError("cache/RAG/character mutation")
+    run = hardcore(sessions)
+    transition(sessions, run)
+    scope = sessions.desktop_sandbox_scope("Kind")
+    with conversation.use_runtime(sessions.desktop_sandbox_runtime(scope)):
+        result = writer.write_turn(req_id="scoped", **args)
+        assert result.history_committed
+        assert len(conversation.messages("Kind")) == 4
+    character.add_messages_to_history.assert_not_called()
+    assert not conversation.messages("Kind")
+
+
 def test_original_history_controller_serves_only_proved_sandbox_rows(sessions, monkeypatch):
     from unittest.mock import Mock
 
@@ -407,10 +433,15 @@ def test_offscreen_stock_editor_clicks_preserve_widget_and_switch_only_the_sessi
         assert panel._sandbox_mode.isEnabled()
         ordinary_entry = panel.user_entry
         ordinary_chat = panel.chat_window
+        panel._staged_images.append(b"previous ordinary draft attachment")
+        panel.clear_staged_images()
+        assert panel.staged_images_snapshot()
         panel._sandbox_mode.click()
         assert panel.chat_window is ordinary_chat and panel.user_entry is ordinary_entry
         assert panel.chat_window.isVisible()
         assert not panel.user_entry.isReadOnly()
+        panel.clear_staged_images()
+        assert not panel.staged_images_snapshot()
         panel.user_entry.setPlainText("typed in the original Qt editor")
         panel.send_button.click()
         calls.send_message.assert_called_once()

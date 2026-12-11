@@ -170,7 +170,8 @@ class HardcoreModelScopeTests(unittest.TestCase):
         request = ChatGenerationRequest(character_id="Kind", desktop_sandbox_scope=guard,
                                         user_input="use my normal settings", req_id="desktop-real")
         self.controller._get_game_state_for_character = Mock(side_effect=AssertionError("ambient world"))
-        with patch.object(self.controller, "process_rag", side_effect=AssertionError("ambient memory")):
+        with patch.object(self.controller, "process_rag", side_effect=AssertionError("ambient memory")), patch.object(
+                self.controller.event_writer, "_fanout_turn", side_effect=AssertionError("ambient cache side effects")):
             response = self.controller.generate_chat(request)
         self.assertEqual(response.text, "Hi .")
         self.assertIn("ordinary Sandbox side", self.prompt_calls[-1])
