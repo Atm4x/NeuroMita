@@ -206,6 +206,21 @@ class SQLiteUnitySessions:
                                (workspace,)).fetchone()
             return json.loads(row[0]) if row else None
 
+    def previous_branch(self, workspace, target_branch_id, *, before=None):
+        """Find the preceding confirmed selection, excluding same-branch saves."""
+        with closing(self._factory()) as conn:
+            row = conn.execute("""
+                SELECT rowid, json_extract(document, '$.source_branch_id')
+                FROM timeline_unity_operations
+                WHERE workspace=? AND pending=0
+                  AND (? IS NULL OR rowid < ?)
+                  AND json_extract(document, '$.state')='complete'
+                  AND json_extract(document, '$.target_branch_id')=?
+                  AND json_extract(document, '$.source_branch_id')<>?
+                ORDER BY rowid DESC LIMIT 1
+            """, (workspace, before, before, target_branch_id, target_branch_id)).fetchone()
+            return tuple(row) if row else None
+
     def put_operation(self, operation):
         pending = operation["state"] not in {"complete", "aborted"}
         with closing(self._factory()) as conn:

@@ -15,10 +15,22 @@ from domain.hardcore_chat import (
     HARDCORE_CHAT_PAGE_SIZE, HardcoreReplyRef, HardcoreTranscriptCursor, HardcoreTranscriptPage, HardcoreTranscriptRow,
 )
 from domain.timeline import EventKind, InvalidTimelineOperation, JsonDocument, TimelineConflict, TimelineNotFound
+from domain.timeline.models import TimelineSelection
 from .session_timeline import SessionTimeline
 from .timeline_history_queries import message_content_text
 from .unity_timeline import UnityTimelineIngress
 from core.state_barrier import StateUnavailable
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopSandboxScope:
+    """Local chat target; not a Unity actor lease or a selection change."""
+
+    observed_selection: TimelineSelection
+    session_id: str
+    branch_id: str
+    character_id: str
+    context_epoch: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +169,39 @@ class UnitySessions:
 
     def active_requires_exact_actor_memory(self):
         return self.store.hardcore_policy(self.runtime.timeline.branch.session_id) is not None
+
+    def _desktop_sandbox_branch(self, selection):
+        # A previous regular branch is usable without Unity running. The
+        # durable, completed transitions prove ownership/order across restarts.
+        branch = self.runtime.repository.get_branch(selection.branch_id)
+        before = None
+        while self.store.hardcore_policy(branch.session_id) is not None:
+            prior = self.store.previous_branch(self.runtime.workspace_name, branch.branch_id, before=before)
+            if prior is None:
+                raise StateUnavailable("No confirmed Sandbox history for the selected Hardcore session")
+            before, source_id = prior
+            branch = self.runtime.repository.get_branch(source_id)
+        return branch
+
+    def desktop_sandbox_scope(self, character_id):
+        character_id = self._identity(character_id)
+        if character_id.startswith("hc_actor_"):
+            raise InvalidTimelineOperation("Hardcore actors do not belong to Desktop Sandbox")
+        with self._lock:
+            if self.store.pending(self.runtime.workspace_name):
+                raise StateUnavailable("Unity transition requires reconciliation")
+            selection = self.runtime.selection
+            branch = self._desktop_sandbox_branch(selection)
+            epoch = self.runtime.repository.context_epoch(branch.branch_id, character_id)
+            return DesktopSandboxScope(selection, branch.session_id, branch.branch_id, character_id, epoch)
+
+    @contextmanager
+    def desktop_sandbox_access(self, scope):
+        with self._lock:
+            if (type(scope) is not DesktopSandboxScope
+                    or scope != self.desktop_sandbox_scope(scope.character_id)):
+                raise StateUnavailable("Desktop Sandbox session or character history changed")
+            yield SessionTimeline(self.runtime.repository, scope.branch_id)
 
     def _settle_admission(self):
         with self.runtime.state.bind(self.runtime.state.current_ticket()), self.runtime.state.exclusive():
