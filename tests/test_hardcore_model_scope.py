@@ -156,3 +156,31 @@ class HardcoreModelScopeTests(unittest.TestCase):
         self.assertIn("unique Bravo", self.prompt_calls[-1])
         with self.assertRaises(InvalidTimelineOperation):
             self.controller.generate_chat(ChatGenerationRequest(character_id="Kind", user_input="bypass"))
+
+    def test_scoped_desktop_reuses_normal_model_and_history_without_game_effects(self):
+        guard = self.sessions.desktop_sandbox_scope("Kind")
+        hc = self.f.runtime.timeline.branch
+        self.f.conversation.record_message(
+            {"message_id": "hc-sealed", "content": "private Hardcore side"}, ("Kind",),
+            actor_id="Player", player=True)
+        with self.f.conversation.use_runtime(self.sessions.desktop_sandbox_runtime(guard)):
+            self.f.conversation.record_message(
+                {"message_id": "desktop-prior", "content": "ordinary Sandbox side"}, ("Kind",),
+                actor_id="Player", player=True)
+        request = ChatGenerationRequest(character_id="Kind", desktop_sandbox_scope=guard,
+                                        user_input="use my normal settings", req_id="desktop-real")
+        self.controller._get_game_state_for_character = Mock(side_effect=AssertionError("ambient world"))
+        with patch.object(self.controller, "process_rag", side_effect=AssertionError("ambient memory")):
+            response = self.controller.generate_chat(request)
+        self.assertEqual(response.text, "Hi .")
+        self.assertIn("ordinary Sandbox side", self.prompt_calls[-1])
+        self.assertNotIn("private Hardcore side", self.prompt_calls[-1])
+        self.assertEqual(self.controller._resolve_preset_id.call_args.args[-1], "Kind")
+        self.assertEqual(self.controller.model.generate.call_args.kwargs["preset_id"], 4)
+        self.assertIsNone(response.voice_profile)
+        self.assertFalse(self.controller.model.generate.call_args.kwargs["capabilities_override"]["structured_output"])
+        self.assertFalse(self.controller.model.generate.call_args.kwargs["capabilities_override"]["action_memory"])
+        self.assertEqual(self.f.runtime.selection.branch_id, hc.branch_id)
+        self.assertTrue(any("ordinary Sandbox side" in str(row) and "desktop-prior" in str(row)
+                            for row in self.f.runtime.repository.read(guard.branch_id)))
+        self.assertFalse(any("use my normal settings" in str(row) for row in self.f.runtime.timeline.events()))

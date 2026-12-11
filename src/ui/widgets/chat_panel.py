@@ -155,15 +155,16 @@ class ChatPanel(QWidget):
                 self._shown_hardcore_rows = ()
         sandbox_history = state.hardcore_active and not state.read_only
         self.composer_warning_label.setText(
-            _("Отправка из Песочницы во время хардкора пока недоступна.",
-              "Sending from Sandbox during Hardcore is not available yet.") if sandbox_history else state.warning
+            state.warning
         )
-        self.composer_bar.setVisible(not state.blocked and not state.composer_locked)
-        self.composer_warning.setVisible(state.blocked or sandbox_history)
-        cancel_mode = state.active_generation_count > 0
+        self.composer_bar.setVisible(not state.blocked and not state.read_only)
+        self.composer_warning.setVisible(state.blocked)
+        cancel_mode = state.active_generation_count > 0 and not sandbox_history
         self._set_send_button_mode(cancel_mode)
-        self.send_button.setEnabled(not state.composer_locked and (cancel_mode or state.can_submit))
-        self.user_entry.setReadOnly(state.composer_locked)
+        self.send_button.setEnabled(not state.read_only and (cancel_mode or state.can_submit))
+        self.user_entry.setReadOnly(state.read_only)
+        self.attach_button.setEnabled(not state.composer_locked)
+        self.send_screen_button.setEnabled(not state.composer_locked)
         self._render_microphone(state)
         if (not state.read_only and self._actions.enter_sandbox_view is not None
                 and (old.read_only or old.hardcore_active != state.hardcore_active)):
@@ -335,9 +336,9 @@ class ChatPanel(QWidget):
         return QIcon(pixmap)
 
     def _on_send_button_clicked(self) -> None:
-        if self._state.composer_locked:
+        if self._state.read_only:
             return
-        if self._state.active_generation_count > 0:
+        if self._state.active_generation_count > 0 and not self._state.hardcore_active:
             self._actions.cancel_active_generations()
             return
         self._send_if_available()

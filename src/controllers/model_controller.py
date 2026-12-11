@@ -31,6 +31,7 @@ from services.contracts import (
     ModelStateService,
     PromptBuildRequest,
     PromptBuilderService,
+    RuntimeCapabilities,
     UtilityGenerationRequest,
     UtilityGenerationResult,
     SettingsService,
@@ -62,7 +63,7 @@ from services.interim_tool_speech import supports_interim_tool_speech
 from domain.world_character_relations import get_world_context_text
 from domain.conversation_message_ids import ConversationMessageIds
 from domain.timeline.errors import InvalidTimelineOperation, TimelineNotFound
-from services.unity_sessions import HardcoreActorMemory, UnitySessions
+from services.unity_sessions import DesktopSandboxScope, HardcoreActorMemory, UnitySessions
 from domain.working_state import working_state_transition
 from services.conversation_timeline import ConversationTimeline
 from utils.structured_response_parser import (
@@ -1520,6 +1521,24 @@ class ModelController(GenerationService, ModelStateService):
     # ---------------------------------------------------------------------
 
     def generate_chat(self, request: ChatGenerationRequest) -> Optional[ChatGenerationResult]:
+        desktop = request.desktop_sandbox_scope
+        if desktop is None:
+            return self._generate_chat(request)
+        sessions = services().get_optional(UnitySessions)
+        conversation = getattr(self.event_writer, "timeline", None)
+        if (type(desktop) is not DesktopSandboxScope or sessions is None or conversation is None
+                or request.character_id != desktop.character_id
+                or desktop.character_id in {"GameMaster", "TwoD"}
+                or request.event_type != "chat" or request.sender != "Player"
+                or request.task_uid or request.hardcore_actor_memory or request.timeline_event_id
+                or request.timeline_initiate or request.game_state or request.dialogue
+                or request.system_input or request.participants or request.image_data):
+            raise InvalidTimelineOperation("Invalid scoped Desktop Sandbox generation")
+        scoped_runtime = sessions.desktop_sandbox_runtime(desktop)
+        with conversation.use_runtime(scoped_runtime):
+            return self._generate_chat(request)
+
+    def _generate_chat(self, request: ChatGenerationRequest) -> Optional[ChatGenerationResult]:
         if request.cancellation is not None:
             request.cancellation.raise_if_cancelled()
         sessions = services().get_optional(UnitySessions)
@@ -1535,7 +1554,8 @@ class ModelController(GenerationService, ModelStateService):
                 raise InvalidTimelineOperation("The response belongs to a different exact Mita")
             registry = use(CharacterRegistry)
             char = registry.get_exact_actor(scope, sessions)
-        elif sessions is not None and sessions.active_requires_exact_actor_memory():
+        elif (request.desktop_sandbox_scope is None and sessions is not None
+              and sessions.active_requires_exact_actor_memory()):
             raise InvalidTimelineOperation("An active Hardcore turn needs a verified actor memory stamp")
         elif request.character_id:
             char = self._get_character_ref(str(request.character_id))
@@ -1625,6 +1645,7 @@ class ModelController(GenerationService, ModelStateService):
         char_id = getattr(char, "char_id", "") or ""
         char_name = getattr(char, "display_name", "") or ""
         exact = request.hardcore_actor_memory is not None
+        desktop_sandbox = request.desktop_sandbox_scope is not None
         template_id = getattr(char, "template_id", char_id) if exact else char_id
         is_game_master = char_id.casefold() == "gamemaster"
         character_profile = runtime_profile_for(char)
@@ -1635,6 +1656,7 @@ class ModelController(GenerationService, ModelStateService):
             request.cancellation.raise_if_cancelled()
         if (
             not is_game_master
+            and not desktop_sandbox
             and character_profile.rag_enabled
             and bool(self.settings.get("RAG_ENABLED", False))
             and policy.react_level != 1
@@ -1649,7 +1671,7 @@ class ModelController(GenerationService, ModelStateService):
         # Core-memory triggers (e.g. the code 23 easter egg) are exact hooks:
         # they fire on precise player input, independent of RAG availability or
         # embedding similarity of a two-digit message.
-        if not is_game_master and character_profile.core_memory_enabled:
+        if not is_game_master and not desktop_sandbox and character_profile.core_memory_enabled:
             try:
                 from managers.core_memory_triggers import core_memory_context
                 with _timeline_effect_scope(self) if exact else nullcontext():
@@ -1657,7 +1679,9 @@ class ModelController(GenerationService, ModelStateService):
             except Exception as _core_err:
                 logger.warning(f"[{char_id}] core-memory trigger check failed (ignored): {format_exception(_core_err)}")
 
-        if exact:
+        if desktop_sandbox:
+            game_state = {}
+        elif exact:
             exact_context = (request.game_state or {}).get("exact_gameplay_context")
             game_state = {"exact_gameplay_context": exact_context} if exact_context else {}
         else:
@@ -1682,7 +1706,7 @@ class ModelController(GenerationService, ModelStateService):
             game_state["character_world_context"] = character_world_context
 
         with self._temporary_system_infos_lock:
-            extra_system_infos = list(self._temporary_system_infos.get(char_id, ()))
+            extra_system_infos = [] if desktop_sandbox else list(self._temporary_system_infos.get(char_id, ()))
 
         cfg = getattr(self.model, "cfg", None)
 
@@ -1729,7 +1753,7 @@ class ModelController(GenerationService, ModelStateService):
             effective_capabilities["structured_output"] = True
 
         _tools_on = (
-            not exact and bool(self.settings.get("TOOLS_ON", True))
+            not exact and not desktop_sandbox and bool(self.settings.get("TOOLS_ON", True))
             and not is_game_master
             and character_profile.tools_enabled
             and bool(effective_capabilities.get("tools_prompt_enabled", True))
@@ -1741,7 +1765,7 @@ class ModelController(GenerationService, ModelStateService):
         skill_mode = str(
             self.settings.get("SKILL_LOADING_MODE", "on_demand") or "on_demand"
         ).strip().lower()
-        eager_skills = not exact and skill_mode == "eager"
+        eager_skills = not exact and not desktop_sandbox and skill_mode == "eager"
         _enabled_tools = [
             n for n in _ALL_TOOLS_LIST
             if self.settings.get(f"TOOL_ENABLED_{n}", _DEFAULT_TOOL_ENABLED.get(n, False))
@@ -1902,9 +1926,14 @@ class ModelController(GenerationService, ModelStateService):
                 or char.get_variable("secretExposedFirst", False)
             ) if isinstance(char, SecretExposedCharacter) else False
             has_custom_params = bool(getattr(char, "custom_params", []) or [])
+        if desktop_sandbox:
+            effective_capabilities.update(structured_output=False, skills=False, action_memory=False,
+                                          desktop_sandbox=True)
         profile = resolve_structured_response_capabilities(
             settings=self.settings,
-            runtime=runtime_capabilities(settings=self.settings),
+            runtime=(RuntimeCapabilities(connected=False, remote_only=True,
+                                         structured_segment_exclude_fields=())
+                     if desktop_sandbox else runtime_capabilities(settings=self.settings)),
             character=SimpleNamespace(
                 secret_capable=isinstance(char, SecretExposedCharacter),
                 secret_revealed=secret_revealed,
@@ -1970,7 +1999,7 @@ class ModelController(GenerationService, ModelStateService):
             previous_player_message_source=request.previous_player_message_source,
             gm_instruction_override=request.gm_instruction_override,
         )
-        if not exact:
+        if not exact and not desktop_sandbox:
             self._capture_generation_input(
                 request=request,
                 char_id=char_id,
@@ -2019,7 +2048,7 @@ class ModelController(GenerationService, ModelStateService):
         effective_capabilities["roleplay_enabled"] = roleplay_enabled
 
         if event_type == "chat":
-            if not exact:
+            if not exact and not desktop_sandbox:
                 self._record_context_snapshot(char_id, "chat", combined_messages)
 
         active_pricing = None
@@ -2054,7 +2083,7 @@ class ModelController(GenerationService, ModelStateService):
             health_ticket = None
             health_probe = getattr(getattr(self.model, "request_runner", None), "main_dialogue_health_ticket", None)
             message_source = request.player_message_source
-            if (callable(health_probe) and normalized_event_type == "chat" and visible_user_input.strip() and
+            if (not desktop_sandbox and callable(health_probe) and normalized_event_type == "chat" and visible_user_input.strip() and
                     not image_data and getattr(message_source, "value", message_source) in {"game", "application"}):
                 # Records a real request only; never schedules a generation for health.
                 health_ticket = health_probe(preset_id, task_uid or req_id)
@@ -2070,6 +2099,8 @@ class ModelController(GenerationService, ModelStateService):
 
                 preflight()
                 _assert_timeline_current(self)
+            elif desktop_sandbox:
+                preflight = lambda: _assert_timeline_current(self)
             with perf_span(trace_id, "llm.total", streaming=bool(policy.allow_streaming)):
                 llm_response = self.model.generate(
                     combined_messages,
@@ -2081,6 +2112,8 @@ class ModelController(GenerationService, ModelStateService):
                     request_options_override={
                         "trace_id": trace_id,
                         "cancellation": request.cancellation,
+                        **({"suppress_context_capture": True, "provider_preflight": preflight,
+                            "suppress_failure_events": True} if desktop_sandbox else {}),
                         **({"hardcore_context_scope": (scope.session_id, scope.branch_id, scope.owner_id),
                             "provider_preflight": preflight,
                             "suppress_failure_events": True} if exact else {}),
@@ -2203,22 +2236,22 @@ class ModelController(GenerationService, ModelStateService):
                 return structured_result
 
             inline_graph_json: Optional[str] = None
-            if (bool(self.settings.get("RAG_ENABLED", False))
+            if (not desktop_sandbox and bool(self.settings.get("RAG_ENABLED", False))
                     and bool(self.settings.get("GRAPH_EXTRACTION_ENABLED", False))
                     and bool(self.settings.get("GRAPH_EXTRACTION_INLINE", False))):
                 visible_raw, inline_graph_json = _strip_graph_tag(visible_raw)
 
             with _timeline_effect_scope(self), character_lock(char_id):
                 with perf_span(trace_id, "generation.nlp_postprocess"):
-                    processed = (_hardcore_speech_text(visible_raw) if exact else
+                    processed = (_hardcore_speech_text(visible_raw) if exact or desktop_sandbox else
                                  char.process_response_nlp_commands(
                                      visible_raw, self.settings.get("SAVE_MISSED_MEMORY", False),
                                  ))
-                if hasattr(char, "flush_variables"):
+                if not desktop_sandbox and hasattr(char, "flush_variables"):
                     char.flush_variables()
                 created_memory_ids = list(getattr(char, "_last_created_memory_ids", None) or [])
                 voice_profile = None
-                if hasattr(char, "to_voice_profile"):
+                if not desktop_sandbox and hasattr(char, "to_voice_profile"):
                     try:
                         voice_profile = char.to_voice_profile()
                     except Exception:
@@ -2270,7 +2303,7 @@ class ModelController(GenerationService, ModelStateService):
                         dialogue=request.dialogue,
                     )
                     assistant_message_id = history_write.assistant_message_id
-                    if not exact:
+                    if not exact and not desktop_sandbox:
                         self._publish_history_commit(history_write, character_id=char_id)
 
             self._store_last_usage(
@@ -2284,9 +2317,10 @@ class ModelController(GenerationService, ModelStateService):
 
             self.event_bus.emit(Events.Model.ON_SUCCESSFUL_RESPONSE)
 
-            self._consume_temporary_system_infos(char_id, extra_system_infos)
+            if not desktop_sandbox:
+                self._consume_temporary_system_infos(char_id, extra_system_infos)
 
-            if not exact:
+            if not exact and not desktop_sandbox:
                 self.event_bus.emit(Events.History.MESSAGE_COMPLETED, {
                     "character_id": char_id,
                     "character_ref": char,

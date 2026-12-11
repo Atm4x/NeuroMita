@@ -132,13 +132,15 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         if isinstance(intent, ChatHardcoreReplyContextRequested):
             self._open_hardcore_reply_context(intent.ref)
             return
-        if self.state.composer_locked:
-            return
         if isinstance(intent, ChatMicrophoneToggled):
-            self._toggle_microphone()
+            if not self.state.composer_locked:
+                self._toggle_microphone()
             return
         if isinstance(intent, ChatInputChanged):
-            self._apply_input(intent.has_text, intent.staged_count)
+            if not self.state.read_only:
+                self._apply_input(intent.has_text, intent.staged_count)
+            return
+        if self.state.composer_locked:
             return
         if isinstance(intent, ChatOpenHistoryRequested):
             self._open_history(intent.character_id)
@@ -189,6 +191,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
     def _refresh_hardcore_view(self) -> None:
         selected = self.state.hardcore_selected
         sandbox_selected = self.state.sandbox_selected
+        mode_revision = self.state.mode_revision
         owner_id = self.state.hardcore_owner
         cursor = self.state.hardcore_cursor
         revision = self._hardcore_revision
@@ -203,11 +206,17 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
 
         def applied(result):
             active, new_revision, page, roster = result
-            if (selected, sandbox_selected, owner_id, cursor) != (
-                self.state.hardcore_selected, self.state.sandbox_selected, self.state.hardcore_owner, self.state.hardcore_cursor,
+            if (mode_revision, selected, sandbox_selected, owner_id, cursor) != (
+                self.state.mode_revision, self.state.hardcore_selected, self.state.sandbox_selected,
+                self.state.hardcore_owner, self.state.hardcore_cursor,
             ):
                 return
             read_only = selected or (active and not sandbox_selected)
+            if read_only and page is not None:
+                sessions = services().get_optional(UnitySessions)
+                if (sessions is not None
+                        and not sessions.desktop_hardcore_revision_current(new_revision, transcript=selected)):
+                    return
             if read_only and page is not None:
                 self._hardcore_revision = new_revision
             self._set_hardcore_view(selected, active, page=page, roster=roster)
@@ -223,9 +232,11 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
 
     def _open_hardcore_reply_context(self, ref: HardcoreReplyRef) -> None:
         selected, owner = self.state.hardcore_selected, self.state.hardcore_owner
+        mode_revision = self.state.mode_revision
 
         def still_visible():
-            return (self.state.read_only and self.state.hardcore_selected == selected
+            return (self.state.read_only and self.state.mode_revision == mode_revision
+                    and self.state.hardcore_selected == selected
                     and self.state.hardcore_owner == owner
                     and any(row.reply == ref for row in self.state.hardcore_transcript))
 
@@ -358,6 +369,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         normalized = tuple(str(path) for path in paths if str(path).strip())
         if not normalized:
             return
+        mode_revision = self.state.mode_revision
 
         def worker() -> tuple[bytes, ...]:
             import os
@@ -419,8 +431,9 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         self.run_exclusive(
             "chat-stage-files",
             worker,
-            self._stage_images,
-            lambda error: self.emit_effect(ChatShowError("Images", format_exception(error))),
+            lambda images: self._stage_images(images) if self.state.mode_revision == mode_revision else None,
+            lambda error: self.emit_effect(ChatShowError("Images", format_exception(error)))
+            if self.state.mode_revision == mode_revision else None,
         )
 
     def _stage_images(self, images: tuple[bytes, ...]) -> None:
@@ -436,6 +449,8 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         self.emit_effect(ChatImagesStaged(normalized))
 
     def _capture_screen(self) -> None:
+        mode_revision = self.state.mode_revision
+
         def worker() -> tuple[bytes, ...]:
             capture = services().get_optional(CaptureService)
             if capture is None:
@@ -446,6 +461,8 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             return tuple(bytes(frame) for frame in frames if frame)
 
         def applied(images: tuple[bytes, ...]) -> None:
+            if self.state.mode_revision != mode_revision or self.state.composer_locked:
+                return
             if not images:
                 self.emit_effect(
                     ChatShowError(

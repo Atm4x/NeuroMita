@@ -23,6 +23,7 @@ from managers.unity_retry_store import UnityRetryStore
 from core.request_policy import RequestPolicy, resolve_policy
 from core.performance_trace import get_trace, perf_mark, perf_mark_once, performance_traces
 from core.trace_context import trace_scope
+from core.state_barrier import StateUnavailable
 from services.contracts import (
     CharacterRegistry,
     ChatGenerationRequest,
@@ -42,8 +43,8 @@ from services.llm_stream import LLMStreamEvent, LLMStreamEventType
 from services.dialogue_runtime_state import get_dialogue_runtime_state_service
 from services.stream_presentation import TextDeltaCoalescer
 from services.conversation_timeline import ConversationTimeline
-from services.unity_sessions import HardcoreActorMemory, UnitySessions
-from domain.timeline.errors import InvalidTimelineOperation
+from services.unity_sessions import DesktopSandboxScope, HardcoreActorMemory, UnitySessions
+from domain.timeline.errors import InvalidTimelineOperation, TimelineNotFound
 from domain.timeline.models import TimelineTurn
 from core.services import services
 from schemas.structured_response import RESPONSE_PROTOCOL_VERSION
@@ -541,6 +542,7 @@ class ChatController(ChatService, GenerationActivityService):
         timeline_initiate: bool = False,
         timeline_turn: TimelineTurn | None = None,
         hardcore_actor_memory: dict | None = None,
+        desktop_sandbox_scope: DesktopSandboxScope | None = None,
     ):
         """Полный путь одного запроса. Выполняется в пуле GENERATION.
 
@@ -590,6 +592,13 @@ class ChatController(ChatService, GenerationActivityService):
                 if sessions is None or exact_scope.owner_id != character_id or not task_uid:
                     raise InvalidTimelineOperation("Exact model task identity is not verified")
                 sessions.assert_actor_memory(exact_scope)
+            elif desktop_sandbox_scope is not None:
+                if (sessions is None or type(desktop_sandbox_scope) is not DesktopSandboxScope
+                        or character_id != desktop_sandbox_scope.character_id or task_uid
+                        or str(event_type or "chat") != "chat" or sender != "Player"
+                        or image_data or game_state or dialogue is not None or system_input or participants):
+                    raise InvalidTimelineOperation("Invalid scoped Desktop Sandbox generation")
+                sessions.assert_desktop_sandbox_scope(desktop_sandbox_scope)
             elif sessions is not None and sessions.active_requires_exact_actor_memory():
                 raise InvalidTimelineOperation("An active Hardcore turn needs a verified actor memory stamp")
             elif dialogue is not None and dialogue.conversation_id:
@@ -607,6 +616,8 @@ class ChatController(ChatService, GenerationActivityService):
 
             if exact_scope is not None:
                 eff_policy = replace(eff_policy, allow_streaming=False, echo_to_ui=False)
+            elif desktop_sandbox_scope is not None:
+                eff_policy = replace(eff_policy, allow_streaming=False, echo_to_ui=False, allow_voiceover=False)
 
             if task_uid:
                 self.event_bus.emit(Events.Task.UPDATE_TASK_STATUS, {
@@ -794,6 +805,7 @@ class ChatController(ChatService, GenerationActivityService):
                     timeline_initiate=timeline_initiate,
                     timeline_turn=timeline_turn,
                     hardcore_actor_memory=hardcore_actor_memory,
+                    desktop_sandbox_scope=desktop_sandbox_scope,
                     task_uid=task_uid,
                     trace_id=trace_id,
                     cancellation=cancellation,
@@ -811,6 +823,9 @@ class ChatController(ChatService, GenerationActivityService):
 
             if exact_scope is not None:
                 sessions.assert_actor_memory(exact_scope)
+            if desktop_sandbox_scope is not None:
+                sessions.assert_desktop_sandbox_scope(desktop_sandbox_scope)
+                return result
             if result is None:
                 trace_status = "error"
                 trace_error_stage = "generation"
@@ -1181,10 +1196,32 @@ class ChatController(ChatService, GenerationActivityService):
         """Ставит запрос в пул генераций. Переполнение — явный отказ, а не рост очереди."""
         task_uid = kwargs.get("task_uid")
         trace_id = kwargs.get("trace_id")
+        route_guard = kwargs.pop("desktop_chat_guard", None)
+        desktop = kwargs.get("desktop_sandbox_scope")
+
+        def finish_desktop(result=None):
+            self.event_bus.emit(Events.History.MESSAGES_COMMITTED, {
+                "character_id": kwargs.get("character_id"),
+                "desktop_chat_guard": route_guard,
+                "desktop_scope": desktop,
+                "desktop_request_id": kwargs.get("req_id"),
+                "desktop_input": kwargs.get("user_input"),
+                "desktop_error": result is None or not getattr(result, "text", ""),
+            })
+
         with trace_scope(trace_id):
             conversation_timeline = services().get_optional(ConversationTimeline)
             sessions = services().get_optional(UnitySessions)
-            if conversation_timeline is not None and (kwargs.get("hardcore_actor_memory") is not None
+            if desktop is not None:
+                if type(desktop) is not DesktopSandboxScope or sessions is None:
+                    return
+                try:
+                    runtime = sessions.desktop_sandbox_runtime(desktop)
+                    kwargs["timeline_turn"] = runtime.capture(character_id=desktop.character_id)
+                except (InvalidTimelineOperation, StateUnavailable, TimelineNotFound):
+                    finish_desktop()
+                    return
+            elif conversation_timeline is not None and (kwargs.get("hardcore_actor_memory") is not None
                     or sessions is None or not sessions.active_requires_exact_actor_memory()):
                 game_state = kwargs.get("game_state") or {}
                 consumed = game_state.get("_timeline_event_ids") or ()
@@ -1199,9 +1236,24 @@ class ChatController(ChatService, GenerationActivityService):
             self._register_generation(operation_id, cancellation, str(kwargs.get("character_id") or ""))
             perf_mark(trace_id, "generation.enqueued")
             try:
-                executors().try_submit(Pools.GENERATION, self._run_request, **kwargs)
+                future = executors().try_submit(Pools.GENERATION, self._run_request, **kwargs)
+                if desktop is not None:
+                    def completed(done):
+                        try:
+                            result = done.result()
+                            sessions.assert_desktop_sandbox_scope(desktop)
+                        except Exception:
+                            # The global generation queue also checks its StateBarrier
+                            # before entering _run_request; that failure still ends
+                            # the desktop operation and cannot send a fallback.
+                            self._finish_generation(operation_id)
+                            result = None
+                        finish_desktop(result)
+                    future.add_done_callback(completed)
             except PoolSaturated:
                 self._finish_generation(operation_id)
+                if desktop is not None:
+                    finish_desktop()
                 performance_traces().finish(trace_id, "rejected", error_stage="generation.pool", error_type="PoolSaturated")
                 logger.warning("Очередь генераций переполнена — запрос отклонён.")
                 if task_uid:
@@ -1249,13 +1301,20 @@ class ChatController(ChatService, GenerationActivityService):
 
     def _on_send_message(self, event: Event):
         data = event.data or {}
+        desktop = data.get("desktop_sandbox_scope")
+        route_guard = data.get("desktop_chat_guard")
+        if desktop is not None and (
+                type(desktop) is not DesktopSandboxScope or desktop.character_id != data.get("character_id")
+                or not isinstance(route_guard, tuple) or len(route_guard) != 3 or route_guard[2] is not True
+                or data.get("hardcore_actor_memory") or data.get("task_uid")):
+            return
         image_data = data.get("image_data", [])
         trace_id = self._ensure_perf_trace(data)
         sessions = services().get_optional(UnitySessions)
         exact_mode = data.get("hardcore_actor_memory") is not None or (
             sessions is not None and sessions.active_requires_exact_actor_memory()
         )
-        if exact_mode or "previous_player_message_source" in data:
+        if exact_mode or desktop is not None or "previous_player_message_source" in data:
             player_message_source = parse_player_message_source(data.get("player_message_source"))
             previous_player_message_source = parse_player_message_source(
                 data.get("previous_player_message_source")
@@ -1317,6 +1376,8 @@ class ChatController(ChatService, GenerationActivityService):
             previous_player_message_source=previous_player_message_source,
             gm_instruction_override=data.get("gm_instruction_override"),
             hardcore_actor_memory=data.get("hardcore_actor_memory"),
+            desktop_sandbox_scope=desktop,
+            desktop_chat_guard=route_guard,
             trace_id=trace_id,
         )
 

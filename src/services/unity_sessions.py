@@ -18,6 +18,7 @@ from domain.timeline import EventKind, InvalidTimelineOperation, JsonDocument, T
 from domain.timeline.models import TimelineSelection
 from .session_timeline import SessionTimeline
 from .timeline_history_queries import message_content_text
+from .timeline_runtime import SessionTimelineRuntime
 from .unity_timeline import UnityTimelineIngress
 from core.state_barrier import StateUnavailable
 
@@ -31,6 +32,24 @@ class DesktopSandboxScope:
     branch_id: str
     character_id: str
     context_epoch: int
+
+
+class _PinnedDesktopSandbox:
+    """The normal conversation runtime can select only this verified branch."""
+
+    def __init__(self, sessions, scope):
+        self._sessions, self._scope = sessions, scope
+
+    def selection(self, workspace: str) -> TimelineSelection:
+        # Called under the application's StateBarrier by timeline mutations.
+        # Never acquire UnitySessions._lock here; a Unity transition holds it
+        # while it waits for the barrier to drain.
+        session, scope = self._sessions, self._scope
+        session.assert_desktop_sandbox_scope(scope)
+        return TimelineSelection(scope.branch_id, scope.observed_selection.generation)
+
+    def select(self, workspace, branch_id, *, expected):
+        raise InvalidTimelineOperation("Desktop Sandbox cannot change the active Unity selection")
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,19 +207,31 @@ class UnitySessions:
         if character_id.startswith("hc_actor_"):
             raise InvalidTimelineOperation("Hardcore actors do not belong to Desktop Sandbox")
         with self._lock:
-            if self.store.pending(self.runtime.workspace_name):
-                raise StateUnavailable("Unity transition requires reconciliation")
-            selection = self.runtime.selection
-            branch = self._desktop_sandbox_branch(selection)
-            epoch = self.runtime.repository.context_epoch(branch.branch_id, character_id)
-            return DesktopSandboxScope(selection, branch.session_id, branch.branch_id, character_id, epoch)
+            return self._read_desktop_sandbox_scope(character_id)
+
+    def _read_desktop_sandbox_scope(self, character_id):
+        if self.store.pending(self.runtime.workspace_name):
+            raise StateUnavailable("Unity transition requires reconciliation")
+        selection = self.runtime.selection
+        branch = self._desktop_sandbox_branch(selection)
+        epoch = self.runtime.repository.context_epoch(branch.branch_id, character_id)
+        return DesktopSandboxScope(selection, branch.session_id, branch.branch_id, character_id, epoch)
+
+    def assert_desktop_sandbox_scope(self, scope):
+        if (type(scope) is not DesktopSandboxScope or scope.character_id.startswith("hc_actor_")
+                or scope != self._read_desktop_sandbox_scope(scope.character_id)):
+            raise StateUnavailable("Desktop Sandbox session or character history changed")
+
+    def desktop_sandbox_runtime(self, scope):
+        self.assert_desktop_sandbox_scope(scope)
+        return SessionTimelineRuntime(
+            self.runtime.repository, _PinnedDesktopSandbox(self, scope),
+            workspace_name="desktop-sandbox-view", state=self.runtime.state)
 
     @contextmanager
     def desktop_sandbox_access(self, scope):
         with self._lock:
-            if (type(scope) is not DesktopSandboxScope
-                    or scope != self.desktop_sandbox_scope(scope.character_id)):
-                raise StateUnavailable("Desktop Sandbox session or character history changed")
+            self.assert_desktop_sandbox_scope(scope)
             yield SessionTimeline(self.runtime.repository, scope.branch_id)
 
     def desktop_sandbox_history(self, scope, *, limit, offset=0):
@@ -482,6 +513,15 @@ class UnitySessions:
             HardcoreActorMemory(branch.session_id, branch.branch_id, actor, template, epoch).owner_id: template
             for actor, template, epoch in self.store.actor_memory_view(branch.session_id)
         }
+
+    def desktop_hardcore_revision_current(self, revision, *, transcript=False):
+        """Check the asynchronous GUI page against the current branch and actor epochs."""
+        with self._lock:
+            _active, branch = self._desktop_hardcore_branch(transcript=transcript)
+            if revision is None:
+                return branch is None
+            return bool(branch and revision[:3] == (
+                branch.branch_id, branch.head_sequence, tuple(self._desktop_hardcore_owners(branch).items())))
 
     def desktop_hardcore_view(self, *, transcript=False, known_revision=None, actor_owner="",
                               cursor: HardcoreTranscriptCursor | None = None,

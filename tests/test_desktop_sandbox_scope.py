@@ -121,6 +121,35 @@ def test_actor_epoch_invalidates_queued_desktop_access(sessions):
         sessions.desktop_sandbox_scope("hc_actor_opaque")
 
 
+def test_native_conversation_turn_uses_same_runtime_api_without_switching_unity(sessions):
+    runtime = sessions.runtime
+    regular = runtime.timeline
+    publish(runtime, "ordinary before turn")
+    run = hardcore(sessions)
+    transition(sessions, run)
+    publish(runtime, "Hardcore fact")
+    guard = sessions.desktop_sandbox_scope("Kind")
+    sandbox = sessions.desktop_sandbox_runtime(guard)
+    conversation = ConversationTimeline(runtime)
+    message = {"message_id": "desktop-in", "content": "sandbox action", "speaker": "Player"}
+    with conversation.use_runtime(sandbox):
+        assert conversation.messages("Kind")[0]["content"] == "ordinary before turn"
+        assert runtime.selection.branch_id == run.branch_id
+        pending = sandbox.capture(character_id="Kind")
+        with sandbox.turn_scope(pending):
+            turn = conversation.begin_turn(character_id="Kind", recipients=("Kind",), incoming=message,
+                                           actor_id="Player", player=True, origin_message_id=None,
+                                           event_type="chat", instruction="", operation_id="desktop-in")
+            with sandbox.turn_scope(turn):
+                conversation.complete_turn(message, {"message_id": "desktop-out", "content": "private Sandbox reply",
+                                                       "speaker": "Kind"}, ("Kind",), player=True, origin_message_id=None)
+    assert conversation.messages("Kind")[0]["content"] == "Hardcore fact"
+    assert runtime.repository.find_message(regular.branch_id, "desktop-out")
+    transition(sessions, regular)
+    with pytest.raises(StateUnavailable), sandbox.turn_scope(pending):
+        pytest.fail("A queued turn cannot finish after selection moves")
+
+
 def test_original_history_controller_serves_only_proved_sandbox_rows(sessions, monkeypatch):
     from unittest.mock import Mock
 
@@ -174,7 +203,7 @@ def test_mode_switch_projection_accepts_only_current_sandbox_listener():
     active = ChatPanelState(hardcore_active=True, backend_ready=True, can_send=True)
     assert active.read_only
     sandbox = ChatPanelState(hardcore_active=True, sandbox_selected=True, backend_ready=True, can_send=True)
-    assert not sandbox.read_only and not sandbox.can_submit
+    assert not sandbox.read_only and sandbox.can_submit and sandbox.composer_locked
     strict = ChatPanelState(hardcore_active=False, hardcore_selected=True, backend_ready=True, can_send=True)
     assert strict.read_only and not strict.can_submit
 
@@ -224,3 +253,120 @@ def test_legacy_send_prepared_before_roundtrip_cannot_emit(monkeypatch):
     assert shell.AppShellController.send_message(fake)
     fake.capture_frames.call_args.kwargs["on_ready"](([b"fresh capture"], []))
     fake._finish_send_message.assert_called_once()
+
+
+def test_shell_sends_through_original_event_for_verified_sandbox_only(monkeypatch, sessions):
+    from unittest.mock import Mock
+    from controllers.gui import app_shell_controller as shell
+    from core.events import Events
+
+    publish(sessions.runtime, "Sandbox marker")
+    transition(sessions, hardcore(sessions))
+    view = SimpleNamespace(chat_history_guard=(123, 1, False), chat_history_only=True,
+                           user_input_text=lambda: "my message", staged_images_snapshot=lambda: [],
+                           show_send_error=Mock(), start_desktop_sandbox_send=Mock(return_value=True))
+    fake = SimpleNamespace(_view=view, backend_ready=True, _chat_history_only=lambda: True,
+                           current_character_id=lambda: "Kind", _event_bus=Mock(),
+                           _STAGE_COMMAND_RE=shell.AppShellController._STAGE_COMMAND_RE)
+    monkeypatch.setattr(shell, "use", lambda _: SimpleNamespace(get=lambda _, default=None: default))
+    monkeypatch.setattr(shell, "services", lambda: SimpleNamespace(get_optional=lambda _: sessions))
+    assert not shell.AppShellController.send_message(fake)
+    fake._event_bus.emit.assert_not_called()
+    view.chat_history_guard = (123, 2, True)
+    view.chat_history_only = False
+    assert not shell.AppShellController.send_message(fake, image_data=[b"not a text message"])
+    assert shell.AppShellController.send_message(fake)
+    event, data = fake._event_bus.emit.call_args.args
+    assert event == Events.Chat.SEND_MESSAGE and data["user_input"] == "my message"
+    assert content(sessions, data["desktop_sandbox_scope"]) == "Sandbox marker"
+    assert data["desktop_chat_guard"] == view.chat_history_guard
+    assert "task_uid" not in data and "image_data" not in data
+
+
+def test_legacy_generation_queue_rejection_finishes_only_the_scoped_route(monkeypatch, sessions):
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    from controllers import chat_controller as chat
+    from core.events import Events
+
+    publish(sessions.runtime, "Sandbox marker")
+    transition(sessions, hardcore(sessions))
+    guard = sessions.desktop_sandbox_scope("Kind")
+    future = Future()
+    executor = Mock()
+    executor.try_submit.return_value = future
+    monkeypatch.setattr(chat, "executors", lambda: executor)
+    monkeypatch.setattr(chat, "services", lambda: SimpleNamespace(get_optional=lambda cls:
+                        sessions if cls is UnitySessions else None))
+    controller = SimpleNamespace(event_bus=Mock(), _run_request=Mock(),
+                                 _register_generation=Mock(), _finish_generation=Mock())
+    ui_guard = (123, 7, True)
+    chat.ChatController._submit_request(
+        controller, desktop_sandbox_scope=guard, desktop_chat_guard=ui_guard,
+        user_input="text sent to Sandbox", character_id="Kind", req_id="desktop-queued")
+    worker = executor.try_submit.call_args.kwargs
+    assert worker["timeline_turn"].selection.branch_id == guard.branch_id
+    assert "desktop_chat_guard" not in worker
+    future.set_exception(StateUnavailable("State changed in the generation queue"))
+    controller._finish_generation.assert_called_once()
+    name, payload = controller.event_bus.emit.call_args.args
+    assert name == Events.History.MESSAGES_COMMITTED
+    assert payload["desktop_chat_guard"] == ui_guard and payload["desktop_error"]
+
+
+def test_late_scoped_result_cannot_clear_a_different_or_retyped_draft():
+    from unittest.mock import Mock
+    from ui.windows.app_window_base import AppWindowBase
+
+    guard = (123, 5, True)
+    view = SimpleNamespace(
+        _desktop_sandbox_pending=(guard,"req1",3), _user_entry_revision=5,
+        user_entry=SimpleNamespace(toPlainText=lambda: "same text", clear=Mock()),
+        chat_history_only=False, chat_history_guard=guard,
+        _shell_actions=SimpleNamespace(current_character_id=lambda:"Kind"),
+        load_chat_history=Mock(), show_send_error=Mock(),
+    )
+    AppWindowBase._on_history_messages_committed(view, {
+        "desktop_chat_guard": guard, "desktop_request_id": "req1", "desktop_input": "same text",
+        "character_id": "Kind",
+    })
+    view.user_entry.clear.assert_not_called()
+    view.load_chat_history.assert_called_once()
+
+    view._desktop_sandbox_pending = (guard, "req2", 5)
+    view.chat_history_guard = (123, 7, True)
+    AppWindowBase._on_history_messages_committed(view, {
+        "desktop_chat_guard": guard, "desktop_request_id": "req2", "desktop_input": "same text",
+        "character_id": "Kind",
+    })
+    view.user_entry.clear.assert_not_called()
+    view.load_chat_history.assert_called_once()
+
+
+def test_hardcore_transcript_callback_is_rejected_after_view_roundtrip():
+    from dataclasses import replace
+    from unittest.mock import Mock
+    from controllers.gui.chat_panel_view_model import ChatPanelViewModel
+    from domain.hardcore_chat import HardcoreTranscriptPage
+    from ui.widgets.chat_panel_presentation import ChatPanelState
+
+    pending = []
+    model = SimpleNamespace(
+        state=ChatPanelState(hardcore_selected=True, hardcore_active=True, mode_revision=4),
+        _hardcore_revision=None, _set_hardcore_view=Mock(),
+        run_coalesced=lambda _, worker, apply: pending.append(apply),
+    )
+    ChatPanelViewModel._refresh_hardcore_view(model)
+    model.state = replace(model.state, mode_revision=6)
+    pending[0]((True, ("old-world",), HardcoreTranscriptPage(), ()))
+    model._set_hardcore_view.assert_not_called()
+
+
+def test_hardcore_projection_revision_rejects_stale_branch_head(sessions):
+    run = hardcore(sessions)
+    transition(sessions, run)
+    _, revision, _, _ = sessions.desktop_hardcore_view(transcript=True)
+    assert sessions.desktop_hardcore_revision_current(revision, transcript=True)
+    publish(sessions.runtime, "a different world head")
+    assert not sessions.desktop_hardcore_revision_current(revision, transcript=True)

@@ -810,6 +810,7 @@ class ChatGenerationRequest:
     timeline_initiate: bool = False
     timeline_turn: TimelineTurn | None = None
     hardcore_actor_memory: Optional[Dict[str, Any]] = None
+    desktop_sandbox_scope: Any = None  # Internal DesktopSandboxScope; never deserialized from the wire.
     task_uid: Optional[str] = None
     policy: Optional[RequestPolicy] = None
     disable_history_compression: bool = False

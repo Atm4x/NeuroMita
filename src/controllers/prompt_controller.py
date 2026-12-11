@@ -1479,8 +1479,10 @@ class PromptController(PromptBuilderService):
         if not char_id:
             raise ValueError("build_prompt: character без char_id")
 
-        from services.mita_stages import get_mita_stage_service
-        get_mita_stage_service().prepare_prompt_context(character)
+        desktop_sandbox = bool((request.capabilities or {}).get("desktop_sandbox"))
+        if not desktop_sandbox:
+            from services.mita_stages import get_mita_stage_service
+            get_mita_stage_service().prepare_prompt_context(character)
 
         event_type = request.event_type
         user_input = request.user_input or ""
@@ -1497,7 +1499,7 @@ class PromptController(PromptBuilderService):
         image_cfg = request.image_quality or {}
         separate_prompts = bool(request.separate_prompts)
         extra_system_infos = request.extra_system_infos or []
-        desktop_context = self._desktop_context_for_character(char_id)
+        desktop_context = {} if desktop_sandbox else self._desktop_context_for_character(char_id)
         game_state = {} if desktop_context else (request.game_state or {})
         character_profile = runtime_profile_for(character)
         capabilities = request.capabilities or {}
@@ -1569,7 +1571,7 @@ class PromptController(PromptBuilderService):
 
         game_state_prompt_content: Optional[str] = None
         try:
-            if not desktop_context and character.get_variable("playingGame", False) and hasattr(character, "game_manager"):
+            if not desktop_sandbox and not desktop_context and character.get_variable("playingGame", False) and hasattr(character, "game_manager"):
                 game_state_prompt_content = character.game_manager.get_active_game_state_prompt()
         except Exception as e:
             logger.warning(f"[PromptController][{char_id}] Ошибка при формировании промпта игры: {format_exception(e)}", exc_info=True)

@@ -1,4 +1,5 @@
 from core.error_utils import format_exception
+from domain.conversation_message_ids import ConversationMessageIds
 
 import base64
 import datetime
@@ -173,6 +174,8 @@ class AppWindowBase(QMainWindow):
         self._token_refresh_pending = False
         self._history_load_inflight = False
         self._history_load_request_id = ""
+        self._desktop_sandbox_pending = None
+        self._user_entry_revision = 0
         self._chat_presentation = ChatPresentationCoordinator()
         self._pending_chat_error = None
 
@@ -589,6 +592,16 @@ class AppWindowBase(QMainWindow):
         self._voice_autosend_timer.stop()
         self.render_chat_cleared()
         return self.load_chat_history()
+
+    def start_desktop_sandbox_send(self, request_id, text, history_guard):
+        pending = self._desktop_sandbox_pending
+        if pending and pending[0] == history_guard:
+            return False
+        self._desktop_sandbox_pending = (history_guard, request_id, self._user_entry_revision)
+        self.render_outgoing_message(
+            user_input=text, image_content=[],
+            message_id=ConversationMessageIds.incoming(request_id), clear_entry=False)
+        return True
 
     def _recover_stalled_history_load(self, request_id: str = ""):
         if not self._history_load_inflight:
@@ -1524,6 +1537,7 @@ class AppWindowBase(QMainWindow):
             self._voice_autosend_timer.stop()
 
     def _on_user_entry_edited(self):
+        self._user_entry_revision += 1
         # Пока игрок печатает, отсчёт до автоотправки начинается заново — иначе
         # таймер обрубил бы фразу на полуслове.
         if self._voice_autosend_timer.isActive():
@@ -1902,9 +1916,24 @@ class AppWindowBase(QMainWindow):
         self.load_chat_history()
 
     def _on_history_messages_committed(self, data: dict) -> None:
+        payload = data if isinstance(data, dict) else {}
+        if payload.get("desktop_chat_guard") is not None:
+            pending = self._desktop_sandbox_pending
+            if not pending or pending[:2] != (payload["desktop_chat_guard"], payload.get("desktop_request_id")):
+                return
+            self._desktop_sandbox_pending = None
+            if (self.chat_history_only or payload["desktop_chat_guard"] != self.chat_history_guard
+                    or str(payload.get("character_id") or "") != str(self._shell_actions.current_character_id() or "")):
+                return
+            if payload.get("desktop_error"):
+                self.show_send_error(_("Не удалось получить ответ в Песочнице.", "Sandbox could not get a reply."))
+            elif (pending[2] == self._user_entry_revision and self.user_entry is not None
+                  and self.user_entry.toPlainText().strip() == payload.get("desktop_input")):
+                self.user_entry.clear()
+            self.load_chat_history()
+            return
         if not self._ambient_chat_events_allowed():
             return
-        payload = data if isinstance(data, dict) else {}
         character_ids = payload.get("character_ids") or []
         if not character_ids and payload.get("character_id"):
             character_ids = [payload.get("character_id")]

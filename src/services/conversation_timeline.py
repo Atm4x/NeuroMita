@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Iterable
 
 from domain.timeline import (
@@ -61,9 +63,24 @@ class ConversationTimeline:
     """Translate application conversation vocabulary into one authoritative timeline."""
 
     def __init__(self, runtime: SessionTimelineRuntime, assets: TimelineAssetStore | None = None):
-        self.runtime = runtime
+        self._runtime = runtime
+        self._runtime_scope = ContextVar("conversation_runtime_scope", default=None)
         self.history_queries = runtime.history_queries
         self.content = TimelineContent(assets)
+
+    @property
+    def runtime(self) -> SessionTimelineRuntime:
+        return self._runtime_scope.get() or self._runtime
+
+    @contextmanager
+    def use_runtime(self, runtime: SessionTimelineRuntime):
+        if runtime.repository is not self._runtime.repository or runtime.state is not self._runtime.state:
+            raise InvalidTimelineOperation("A conversation scope cannot change application state ownership")
+        token = self._runtime_scope.set(runtime)
+        try:
+            yield
+        finally:
+            self._runtime_scope.reset(token)
 
     def find_message(self, message_id: str) -> TimelineEvent:
         timeline = self.runtime.timeline

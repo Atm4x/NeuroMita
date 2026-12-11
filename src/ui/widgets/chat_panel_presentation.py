@@ -53,7 +53,7 @@ class ChatPanelState:
 
     @property
     def can_submit(self) -> bool:
-        return self.can_send and not self.composer_locked and not self.asr_busy
+        return self.can_send and not self.read_only and not self.asr_busy
 
 
 @dataclass(frozen=True, slots=True)

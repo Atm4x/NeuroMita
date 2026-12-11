@@ -26,6 +26,8 @@ from services.contracts import (
     TelegramService,
 )
 from services.unity_sessions import UnitySessions
+from core.state_barrier import StateUnavailable
+from domain.timeline.errors import InvalidTimelineOperation, TimelineNotFound
 from utils import getTranslationVariant as _
 
 from .async_runner import dispatch_to_gui, run_async
@@ -223,8 +225,22 @@ class AppShellController:
             )
             return False
 
+        route_guard = getattr(self._view, "chat_history_guard", None)
+        desktop_scope = None
         if self._chat_history_only():
-            return False
+            if (getattr(self._view, "chat_history_only", False) is True
+                    or not isinstance(route_guard, tuple) or len(route_guard) != 3 or route_guard[2] is not True):
+                return False
+            sessions = services().get_optional(UnitySessions)
+            if sessions is None or system_input or image_data:
+                return False
+            try:
+                desktop_scope = sessions.desktop_sandbox_scope(self.current_character_id())
+                with sessions.runtime.state.access():
+                    sessions.assert_desktop_sandbox_scope(desktop_scope)
+            except (InvalidTimelineOperation, StateUnavailable, TimelineNotFound):
+                self._view.show_send_error(_("Сессия Песочницы недоступна.", "Sandbox session is unavailable."))
+                return False
 
         from_entry = user_input is None
         clear_entry_after_send = False
@@ -242,11 +258,26 @@ class AppShellController:
         settings = use(SettingsService)
         staged_images = self._view.staged_images_snapshot()
         character_id = self.current_character_id()
+        if desktop_scope is not None:
+            if (not str(user_input or "").strip() or character_id != desktop_scope.character_id
+                    or staged_images or self._STAGE_COMMAND_RE.match(str(user_input or "").strip())):
+                self._view.show_send_error(
+                    _("Пока доступно только текстовое сообщение.", "Only plain text is currently supported."))
+                return False
+            req_id = uuid.uuid4().hex
+            if not self._view.start_desktop_sandbox_send(req_id, str(user_input or ""), route_guard):
+                return False
+            self._event_bus.emit(Events.Chat.SEND_MESSAGE, {
+                "user_input": str(user_input or ""), "character_id": character_id, "sender": "Player",
+                "player_message_source": PlayerMessageSource.APPLICATION.value, "req_id": req_id,
+                "desktop_sandbox_scope": desktop_scope, "desktop_chat_guard": route_guard,
+                "trace_id": trace_id,
+            })
+            return True
         if from_entry and self._handle_stage_command(user_input, character_id):
             if getattr(self._view, "user_entry", None) is not None:
                 self._view.user_entry.clear()
             return True
-        route_guard = getattr(self._view, "chat_history_guard", None)
         auto_screen = bool(settings.get("AUTO_ATTACH_IMAGES", False))
         auto_camera = bool(settings.get("ENABLE_CAMERA_CAPTURE", False))
 
