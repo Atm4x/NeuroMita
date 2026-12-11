@@ -715,6 +715,83 @@ class UnitySessionTests(unittest.TestCase):
             self.service.reset_actor_memory(session, branch, "exact_a", "replace-a", "Kind")
             self.assertIsNone(self.service.desktop_hardcore_reply_details(ref))
 
+    def test_retired_react_epoch_cannot_open_an_already_loaded_context(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        from controllers.gui import chat_panel_view_model as panel_vm
+        from handlers.chat_handler import _save_last_request_context
+        from ui.widgets.chat_panel_presentation import ChatHardcoreReplyContextLoaded, ChatPanelState
+
+        self.prepare_hardcore("iron-start")
+        run = self.finish("iron-start")
+        session, branch = run["target_session_id"], run["target_branch_id"]
+        a = self.service.bind_actor_memory(session, branch, "kind_a", "Kind")
+        b = self.service.bind_actor_memory(session, branch, "kind_b", "Kind")
+        timeline = self.runtime.timeline
+
+        def publish_reaction(actor, key, character):
+            cause = timeline.publish(
+                EventKind.UNITY_EVENT, {"description": f"Scoped witness {key}"},
+                observers=(actor.owner_id,), key=f"{key}-react",
+            )
+            snapshot_id = "hc_ctx_" + character * 32
+            marker = f"Model context only for {key}"
+            request = SimpleNamespace(messages=[{"role": "system", "content": marker}], extra={
+                "context_snapshot_id": snapshot_id,
+                "hardcore_context_scope": (session, branch, actor.owner_id),
+            })
+            with patch("handlers.chat_handler._compute_token_usage", return_value={}):
+                _save_last_request_context(request, character_name="Kind")
+            reply = timeline.publish(
+                EventKind.CHARACTER_MESSAGE,
+                {"content": f"Scoped answer {key}", "message": {"context_snapshot_id": snapshot_id}},
+                actor_id=actor.owner_id, observers=(actor.owner_id,),
+                links=(CausalLink(CausalRelation.REACT_TO, cause.event_id),), key=f"{key}-reply",
+            )
+            return reply.event_id, marker
+
+        with patch.dict("os.environ", {"NEUROMITA_BASE_DIR": self.temp.name}):
+            a_reply, a_marker = publish_reaction(a, "old-a", "a")
+            b_reply, b_marker = publish_reaction(b, "peer-b", "b")
+            rows = self.service.desktop_hardcore_view(transcript=True)[2].rows
+            refs = {row.reply.event_id: row.reply for row in rows if row.reply}
+            jobs = []
+            model = SimpleNamespace(
+                state=ChatPanelState(hardcore_selected=True, hardcore_active=True,
+                                     hardcore_transcript=rows),
+                run_latest=lambda _name, worker, apply, _error: jobs.append((worker, apply)),
+                emit_effect=Mock(),
+            )
+            registry = SimpleNamespace(get_optional=lambda cls: self.service if cls is UnitySessions else None)
+            with patch.object(panel_vm, "services", return_value=registry):
+                panel_vm.ChatPanelViewModel._open_hardcore_reply_context(model, refs[a_reply])
+                worker, apply = jobs.pop()
+                read = worker()
+                self.assertIn(a_marker, str(read["messages"]))
+                self.assertNotIn(b_marker, str(read))
+
+                # Pause the worker-to-UI callback here, before the next panel
+                # poll. The bubble/reference is still present in the UI cache.
+                self.service.reset_actor_memory(session, branch, a.actor_id, "a-death", a.template_id)
+                revived = self.service.bind_actor_memory(session, branch, a.actor_id, a.template_id)
+                self.assertEqual(revived.epoch, a.epoch + 1)
+                self.assertEqual(self.service.bind_actor_memory(session, branch, b.actor_id, b.template_id), b)
+                self.assertTrue(any(row.reply == refs[a_reply] for row in model.state.hardcore_transcript))
+                self.assertIsNone(self.service.desktop_hardcore_reply_details(refs[a_reply], transcript=True))
+                apply(read)
+                model.emit_effect.assert_not_called()
+
+                panel_vm.ChatPanelViewModel._open_hardcore_reply_context(model, refs[b_reply])
+                worker, apply = jobs.pop()
+                apply(worker())
+                model.emit_effect.assert_called_once()
+                effect = model.emit_effect.call_args.args[0]
+                self.assertIsInstance(effect, ChatHardcoreReplyContextLoaded)
+                self.assertIn(b_marker, str(effect.data["messages"]))
+                self.assertNotIn(a_marker, str(effect.data))
+
+
     def test_direct_preview_only_reports_exact_text_and_admits_without_provider_evidence(self):
         normal = self.call("hardcore_readiness")
         self.assertIs(normal["capabilities"]["exact_single_owner_text_preview"], False)

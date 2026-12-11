@@ -571,17 +571,26 @@ class UnitySessions:
             older = HardcoreTranscriptCursor(*scope, page_rows[0].sequence) if len(rows) > limit else None
             return active_hardcore, revision, HardcoreTranscriptPage(page_rows, cursor, older), roster
 
+    def _desktop_hardcore_reply_scope(self, ref: HardcoreReplyRef, *, transcript, actor_owner):
+        _, branch = self._desktop_hardcore_branch(transcript=transcript)
+        if (branch is None or (ref.session_id, ref.branch_id) != (branch.session_id, branch.branch_id)
+                or (actor_owner and actor_owner != ref.owner_id)):
+            return None
+        template = self._desktop_hardcore_owners(branch).get(ref.owner_id)
+        return (branch, template) if template else None
+
+    def desktop_hardcore_reply_owner_current(self, ref: HardcoreReplyRef, *, transcript=False, actor_owner=""):
+        """Recheck the exact memory owner before showing an asynchronous reply result."""
+        with self._lock:
+            return self._desktop_hardcore_reply_scope(ref, transcript=transcript, actor_owner=actor_owner) is not None
+
     def desktop_hardcore_reply_details(self, ref: HardcoreReplyRef, *, transcript=False, actor_owner=""):
         """Read the exact reply and its diagnostic snapshot for the current memory owner."""
         with self._lock:
-            _, branch = self._desktop_hardcore_branch(transcript=transcript)
-            if (branch is None or (ref.session_id, ref.branch_id) != (branch.session_id, branch.branch_id)
-                    or (actor_owner and actor_owner != ref.owner_id)):
-                return None
-            actors = self._desktop_hardcore_owners(branch)
-            template = actors.get(ref.owner_id)
-            if not template:
+            scope = self._desktop_hardcore_reply_scope(ref, transcript=transcript, actor_owner=actor_owner)
+            if scope is None:
                 return None  # The exact epoch was replaced, never fall back to another one.
+            branch, template = scope
             details = self.runtime.history_queries.reply_details(
                 branch.branch_id, ref.owner_id, ref.event_id, through=branch.head_sequence,
             )

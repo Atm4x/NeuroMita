@@ -288,8 +288,17 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
                 return sessions.desktop_hardcore_reply_details(ref, transcript=selected, actor_owner=owner)
 
         def applied(data):
-            if still_visible():
-                self.emit_effect(ChatHardcoreReplyContextLoaded(data))
+            if not still_visible():
+                return
+            if data is not None:
+                # The worker may have finished before an amnesia reset, while
+                # the next transcript refresh has not removed the old bubble yet.
+                sessions = services().get_optional(UnitySessions)
+                if sessions is None or not sessions.desktop_hardcore_reply_owner_current(
+                    ref, transcript=selected, actor_owner=owner,
+                ):
+                    return
+            self.emit_effect(ChatHardcoreReplyContextLoaded(data))
 
         self.run_latest("hardcore-reply-context", worker, applied, lambda _error: applied(None))
 
