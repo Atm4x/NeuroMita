@@ -177,9 +177,12 @@ class HardcoreDialogueWireTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(task.data["policy"]["allow_voiceover"], True)
         self.assertIs(task.data["hardcore_gameplay"], True)
         event = self.server.event_bus.emit.call_args.args[1]
-        self.assertEqual(event["system_input"], "You are in the hall.")
+        self.assertEqual(event["system_input"], "")
         self.assertEqual(event["character_id"], actor.owner_id)
-        self.assertEqual(event["game_state"], {"hardcore_gameplay": True})
+        self.assertEqual(event["game_state"], {
+            "hardcore_gameplay": True, "exact_gameplay_context": "You are in the hall.",
+        })
+        self.assertEqual(event["dialogue"]["responder_actor_id"], actor.actor_id)
         segment = {"text": "I'll walk there.", "intents": [{"type": "actor.walk_to_target",
                    "payload": {"target": "room:Hall"}}]}
         self.tasks.update_task_status(task.uid, TaskStatus.SUCCESS, {
@@ -214,6 +217,9 @@ class HardcoreDialogueWireTests(unittest.IsolatedAsyncioTestCase):
             event = self.server.event_bus.emit.call_args.args[1]
             self.assertEqual(event["event_type"], "react")
             self.assertIn("A loud noise", event["system_input"])
+            self.assertNotIn("Private actor context", event["system_input"])
+            self.assertEqual(event["game_state"]["exact_gameplay_context"], "Private actor context")
+            self.assertEqual(event["game_state"]["_reaction_history"], "A loud noise")
             self.assertEqual(event["participants"], [])
 
     async def test_provider_failure_wire_does_not_expose_details(self):

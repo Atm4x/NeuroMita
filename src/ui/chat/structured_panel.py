@@ -3,7 +3,8 @@ StructuredOutputPanel — compact debug display of structured AI response data.
 """
 
 import json
-from PyQt6.QtWidgets import QFrame, QVBoxLayout, QHBoxLayout, QLabel, QWidget, QSizePolicy
+import qtawesome as qta
+from PyQt6.QtWidgets import QFrame, QVBoxLayout, QHBoxLayout, QLabel, QWidget, QSizePolicy, QToolButton
 from PyQt6.QtCore import Qt
 from utils import _
 
@@ -272,6 +273,14 @@ class StructuredOutputPanel(QFrame):
         header_layout.addWidget(_make_badge("Attitude", att, CLR_ATT, self._font_xs, self._header_widget))
         header_layout.addWidget(_make_badge("Boredom", bore, CLR_BORE, self._font_xs, self._header_widget))
         header_layout.addWidget(_make_badge("Stress", stress, CLR_STRESS, self._font_xs, self._header_widget))
+        self._response_context_action = None
+        self._response_context_button = QToolButton(self._header_widget)
+        self._response_context_button.setAutoRaise(True)
+        self._response_context_button.setIcon(qta.icon("fa6s.circle-info", color=CLR_NEUTRAL))
+        self._response_context_button.setToolTip(_("Контекст ответа", "Response context"))
+        self._response_context_button.clicked.connect(self._open_response_context)
+        self._response_context_button.hide()
+        header_layout.addWidget(self._response_context_button)
         header_layout.addStretch()
 
         self._header_widget.mousePressEvent = lambda e: self.toggle()
@@ -288,6 +297,14 @@ class StructuredOutputPanel(QFrame):
 
         outer_layout.addWidget(self._content)
         self._content.setVisible(start_expanded)
+
+    def set_response_context_action(self, action):
+        self._response_context_action = action
+        self._response_context_button.setVisible(action is not None)
+
+    def _open_response_context(self):
+        if self._response_context_action is not None:
+            self._response_context_action()
 
     def _build_brief_view(self, layout: QVBoxLayout, data: dict):
         for i, seg in enumerate(data.get("segments") or [], 1):

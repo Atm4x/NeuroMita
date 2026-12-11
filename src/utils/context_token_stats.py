@@ -10,9 +10,12 @@ from typing import Any, Dict
 _SECTION_MARKERS = (
     ("[Available Tools]", "tools"),
     ("[Current Group Conversation]", "group conversation"),
+    ("[Current Dialogue Turn]", "group conversation"),
+    ("[Unity Gameplay Context]", "Unity runtime"),
     ("[GAME_MASTER_DIRECTIVE]", "game master directive"),
     ("[Active Cognitive Effects]", "Active Cognitive Effects"),
     ("[Recent Effect Aftermath]", "Recent Effect Aftermath"),
+    ("[Recent Cognitive Effect Changes]", "Active Cognitive Effects"),
     ("[Cognitive Effect]", "Cognitive Effect"),
     ("[NeuroMita World State]", "NeuroMita World State"),
     ("[MiSide World State]", "NeuroMita World State"),
@@ -92,10 +95,17 @@ def classify_message_section(msg: Dict[str, Any], is_last_user: bool,
     # Заголовок без провайдерского префикса — чтобы видеть наш реальный маркер.
     core = head[len("[RUNTIME EVENT]"):].lstrip() if is_runtime_event else head
 
+    # Legacy exact requests carried the whole Unity preview as one block.
+    if "--- UNITY RUNTIME RULES ---" in text and "--- UNITY STRUCTURED INTENT CONTRACT ---" in text:
+        if not core.startswith(("[Event]", "[Past session event")):
+            return "Unity runtime"
+
     # 1) Явно оформленные нами блоки контекста — по маркерам.
     role = str(msg.get("role") or "")
+    if core.startswith(("[Event]", "[Event:", "[Past session event")):
+        return "history"
     for marker, section in _SECTION_MARKERS:
-        if core.startswith(marker) or marker in core:
+        if core.startswith(marker):
             # Eager skills precede the dialogue as prompt instructions;
             # on-demand tool results are ordinary historical messages.
             if section == "loaded skills" and role == "system" and not seen_dialogue:

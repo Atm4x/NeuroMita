@@ -497,6 +497,11 @@ def insert_message(
     _ft_sample_id = sample_id
     if role == "assistant" and not _ft_sample_id:
         _ft_sample_id = _pop_sample_id_if_collecting(gui)
+    context_id = context_snapshot_id or _ft_sample_id
+    if _pending_struct_panel is not None and context_id:
+        _pending_struct_panel.set_response_context_action(lambda: gui.chat_message_actions.dispatch(
+            ViewChatSampleContext(str(context_id), "response")
+        ))
     _show_rating_controls = role == "assistant" and _should_show_rating_controls(gui)
 
     segments = (
@@ -804,6 +809,7 @@ def attach_structured_to_stream(gui, structured_data: dict, stream_id="default")
     _get_think_blocks(gui)
     gui._think_block_counter += 1
     _get_think_blocks(gui)[gui._think_block_counter - 1] = panel
+    state["structured_panel"] = panel
 
     segments = (
         (structured_data.get("segments") or [])
@@ -891,6 +897,12 @@ def finish_stream_slot(
         # Надёжный id приходит в payload (из ChatGenerationResult); pop из
         # коллектора — только запасной путь, если id не дотянули явно.
         sample_id = str(sample_id or "") or _pop_sample_id_if_collecting(gui)
+        context_id = context_snapshot_id or sample_id
+        panel = state.get("structured_panel")
+        if panel is not None and context_id:
+            panel.set_response_context_action(lambda: gui.chat_message_actions.dispatch(
+                ViewChatSampleContext(str(context_id), "response")
+            ))
         message_parts = [
             part
             for part in (state.get("message_parts") or [message])

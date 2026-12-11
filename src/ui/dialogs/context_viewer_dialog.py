@@ -578,6 +578,11 @@ class ContextViewerDialog(QDialog):
         params_item.setExpanded(False)
         self._items.append((params_item, "params", self._data.get("extra") or {}))
 
+        if "provider_request_body" in self._data:
+            body_item = QTreeWidgetItem(self._tree, [_("Тело запроса провайдеру", "Provider request body")])
+            body_item.setIcon(0, qta.icon("fa6s.code", color=_ROLE_COLORS["system"]))
+            self._items.append((body_item, "body", self._data["provider_request_body"]))
+
         # Итог по всем сообщениям (#7): всего оценочных токенов и символов —
         # чтобы масштаб всего контекста был виден сразу в шапке ветки.
         total_chars = sum(len(self._content_plain(m.get("content"))) for m in self._messages)
@@ -669,7 +674,15 @@ class ContextViewerDialog(QDialog):
         """Крупная группа сообщения по его секции из оценки токенов."""
         # Старые дампы могут иметь устаревшую/неполную оценку токенов:
         # распознаём блок по фактическому тексту отправленного сообщения.
-        content = self._content_plain(self._messages[idx].get("content")).lstrip()
+        from utils.context_token_stats import classify_message_section
+
+        message = self._messages[idx]
+        inferred = classify_message_section(message, False)
+        if inferred in {"working state", "working state protocol", "Unity runtime", "group conversation"}:
+            return _SECTION_TO_GROUP[inferred]
+        if self._is_event_row(idx):
+            return "history"
+        content = self._content_plain(message.get("content")).lstrip()
         if content.startswith("[LOADED SKILLS]"):
             section = (self._est_by_index.get(idx) or {}).get("section") or ""
             first_history = getattr(self, "_first_history_idx", None)
@@ -803,6 +816,12 @@ class ContextViewerDialog(QDialog):
                 )
                 html = f"<table style='border-spacing:4px'>{rows}</table>"
             self._viewer.setHtml(self._wrap(html))
+
+        elif kind == "body":
+            body = json.dumps(payload, ensure_ascii=False, indent=2)
+            self._viewer.setHtml(self._wrap(
+                f"<div style='font-family:Consolas,monospace'>{self._colorize(body)}</div>"
+            ))
 
         elif kind == "overview":
             lines = [f"<p><b style='color:{_TEXT}'>{_('Всего сообщений', 'Total messages')}:</b> {len(self._messages)}</p>"]
@@ -1163,11 +1182,18 @@ class ContextViewerDialog(QDialog):
                 f"<p style='color:{_MUTED}'><i>{_('No response data saved', 'No response data saved')}</i></p>"
             )
 
-        if response_raw and response_raw != response_text:
+        visible_response = self._data.get("visible_response")
+        if visible_response and visible_response != response_text:
+            sections.append(
+                f"<p><b>{_('Реплика в истории', 'Reply in history')}</b></p>"
+                f"<div>{self._colorize(str(visible_response))}</div>"
+            )
+
+        if response_raw and (self._format_response or response_raw != response_text):
             sections.append(
                 f"<hr style='border-color:{_BORDER}'>"
                 f"<p><b style='color:{_MUTED}'>{_('Raw response', 'Raw response')}</b></p>"
-                f"<div style='color:{_TEXT};font-family:Consolas,monospace'>{self._colorize(self._maybe_format_json(response_raw))}</div>"
+                f"<div style='color:{_TEXT};font-family:Consolas,monospace'>{self._colorize(response_raw)}</div>"
             )
 
         self._response_viewer.setHtml(self._wrap("".join(sections)))
@@ -1788,8 +1814,11 @@ class ContextViewerDialog(QDialog):
         elif kind == "overview":
             act = menu.addAction(_("Копировать все сообщения", "Copy all messages"))
             act.triggered.connect(self._copy_messages)
-        elif kind == "params":
-            act = menu.addAction(_("Копировать параметры", "Copy parameters"))
+        elif kind in {"params", "body"}:
+            act = menu.addAction(
+                _("Копировать тело запроса", "Copy request body") if kind == "body"
+                else _("Копировать параметры", "Copy parameters")
+            )
             act.triggered.connect(
                 lambda: self._copy_text(json.dumps(payload or {}, ensure_ascii=False, indent=2))
             )

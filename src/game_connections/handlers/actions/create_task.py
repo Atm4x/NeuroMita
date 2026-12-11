@@ -7,6 +7,8 @@ from typing import Any, Dict, List, Optional
 
 from core.events import Events
 from core.services import services, use
+from services.conversation_timeline import compact_reaction_history
+from services.dialogue_roster_context import historical_dialogue_observation
 from services.unity_timeline import UnityTimelineIngress, unity_event_visible_to
 from services.unity_sessions import HardcoreActorMemory, UnitySessions
 from domain.timeline import InvalidTimelineOperation, TimelineConflict
@@ -91,6 +93,16 @@ def _normalise_reaction_events(data: Dict[str, Any]) -> List[Dict[str, Any]]:
         })
 
     return events
+
+
+def _reaction_history(reason: str, events: list[dict[str, Any]]) -> str:
+    facts = []
+    for event in events:
+        text = event["reason_content"]
+        fact = historical_dialogue_observation(text) or text
+        count = event["count"]
+        facts.append(f"[{event['reason_type']}] {fact}" + (f" (×{count})" if count > 1 else ""))
+    return compact_reaction_history("\n".join(facts) or reason)
 
 
 def _visible_runtime_events(raw: Any, character_id: str) -> Any:
@@ -445,6 +457,7 @@ class CreateTaskAction:
             model_event_type = "react" if event_type == "react" else "chat"
             policy = resolve_policy(model_event_type=model_event_type, react_level=data.get("react_level"))
             reaction_context = ""
+            game_state = {"hardcore_gameplay": True, "exact_gameplay_context": gameplay_context} if gameplay else {}
             if event_type == "react":
                 if not gameplay:
                     raise InvalidTimelineOperation("Hardcore reaction requires exact gameplay context")
@@ -454,10 +467,11 @@ class CreateTaskAction:
                     await ctx.server._send_aborted_update(ctx.client_id, event_type, template_id,
                         reason="React disabled by settings", req_id=req_id)
                     return
-                lines, _, _, _ = _build_react_prompt(data, character_id=scope.template_id)
+                lines, reason, _, events = _build_react_prompt(data, character_id=scope.template_id)
                 if not lines:
                     raise InvalidTimelineOperation("No visible reaction events")
                 reaction_context = "\n".join(lines)
+                game_state["_reaction_history"] = _reaction_history(reason, events)
             policy = policy.to_dict()
             policy.update(allow_streaming=False, echo_to_ui=False)
             if hardcore.direct_text_preview and not gameplay:
@@ -465,12 +479,12 @@ class CreateTaskAction:
             await _dispatch_task(
                 server=ctx.server, event_bus=ctx.event_bus, ctx=ctx, task_type=model_event_type,
                 model_event_type=model_event_type, policy_dict=policy, user_input=message,
-                system_input="\n".join(part for part in (gameplay_context if gameplay else "", reaction_context) if part),
+                system_input=reaction_context,
                 images=[], character_id=scope.owner_id,
                 character_stats={}, sender="Player", participants=[], req_id=req_id,
                 origin_message_id=None, event_type=event_type,
                 player_message_source=PlayerMessageSource.GAME.value if event_type == "answer" else "",
-                game_state={"hardcore_gameplay": True} if gameplay else None,
+                game_state=game_state, dialogue=dialogue,
                 extra_task_data={"hardcore_gameplay": True} if gameplay else None,
                 hardcore_scope=scope, hardcore=hardcore, abort_reason="Could not start exact Hardcore dialogue",
             )
@@ -838,6 +852,7 @@ class CreateTaskAction:
             react_lines, reason_text, duration, reaction_events = _build_react_prompt(
                 data, character_id=str(character_id),
             )
+            game_state_payload["_reaction_history"] = _reaction_history(reason_text, reaction_events)
             if not react_lines:
                 await server._send_aborted_update(
                     ctx.client_id, event_type, character_id,

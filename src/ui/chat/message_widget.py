@@ -534,6 +534,17 @@ class MessageWidget(QWidget):
         self._error_btn.clicked.connect(lambda: self.retry_requested.emit(self._message_id or ""))
         name_row.addWidget(self._error_btn)
 
+        self._response_context_btn = QPushButton(self._card)
+        self._response_context_btn.setFlat(True)
+        self._response_context_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._response_context_btn.setIcon(qta.icon("fa6s.circle-info", color="#9CA3AF"))
+        self._response_context_btn.setFixedSize(max(16, self._font_sm + 4), max(16, self._font_sm + 4))
+        self._response_context_btn.setStyleSheet("QPushButton { background: transparent; border: none; }")
+        self._response_context_btn.setToolTip(_("Контекст ответа", "Response context"))
+        self._response_context_btn.clicked.connect(self._open_response_context)
+        name_row.addWidget(self._response_context_btn)
+        self._update_response_context_button()
+
         name_row.addStretch()
 
         if role == "assistant" and sample_id and self._show_rating_controls:
@@ -602,7 +613,9 @@ class MessageWidget(QWidget):
         self._name_label.setText(name)
         if self._avatar_label: self._avatar_label.setPixmap(_get_avatar_pixmap(name, self._role))
     def set_time(self, ts: str): self._body.set_time(ts)
-    def set_structured_ref(self, panel): self._structured_panel = panel
+    def set_structured_ref(self, panel):
+        self._structured_panel = panel
+        self._update_response_context_button()
 
     def set_message_id(self, message_id: str):
         """Проставить id уже показанному пузырю.
@@ -615,10 +628,24 @@ class MessageWidget(QWidget):
     def set_sample_id(self, sample_id: str):
         """То же для finetune-сэмпла: он создаётся только после ответа модели."""
         self._sample_id = sample_id or None
+        self._update_response_context_button()
 
     def set_context_snapshot_id(self, context_snapshot_id: str):
         """Bind the immutable request snapshot when a streamed reply finishes."""
         self._context_snapshot_id = context_snapshot_id or None
+        self._update_response_context_button()
+
+    def _update_response_context_button(self):
+        self._response_context_btn.setVisible(self._role == "assistant" and self._structured_panel is None and bool(
+            self._read_only_response_context if self._read_only else self._context_snapshot_id or self._sample_id
+        ))
+
+    def _open_response_context(self):
+        if self._read_only:
+            if self._read_only_response_context is not None:
+                self._read_only_response_context()
+        else:
+            self.view_response_context_requested.emit(self._context_snapshot_id or self._sample_id or "")
 
     def _add_rating_buttons(self, name_row, sample_id: str, font_size: int):
         try:
@@ -710,7 +737,7 @@ class MessageWidget(QWidget):
                 ctx_action.triggered.connect(lambda: self.view_context_requested.emit(_sid))
                 menu.addAction(ctx_action)
                 resp_ctx_action = QAction(_("Просмотреть контекст ответа", "View response context"), self)
-                resp_ctx_action.triggered.connect(lambda: self.view_response_context_requested.emit(_sid))
+                resp_ctx_action.triggered.connect(self._open_response_context)
                 menu.addAction(resp_ctx_action)
             if self._message_id:
                 regen_from_action = QAction(_("Регенерировать отсюда", "Regenerate from here"), self)
@@ -719,7 +746,7 @@ class MessageWidget(QWidget):
 
         if self._read_only and self._role == "assistant" and self._read_only_response_context is not None:
             action = menu.addAction(_("Контекст ответа", "Response context"))
-            action.triggered.connect(self._read_only_response_context)
+            action.triggered.connect(self._open_response_context)
             menu.addSeparator()
 
         selected = self._body._text_label.selectedText() if hasattr(self, '_body') else ""

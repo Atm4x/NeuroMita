@@ -17,6 +17,7 @@ def _viewer(messages: list[dict]) -> ContextViewerDialog:
     viewer = ContextViewerDialog.__new__(ContextViewerDialog)
     viewer._message_meta = {}
     viewer._messages = messages
+    viewer._first_history_idx = None
     viewer._data = {"character_name": "Crazy Mita"}
     return viewer
 

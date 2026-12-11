@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Iterable
 
 from domain.timeline import (
@@ -15,6 +16,22 @@ from .dialogue_roster_context import historical_dialogue_observation
 from .timeline_runtime import SessionTimelineRuntime
 from .timeline_assets import TimelineContent
 from domain.timeline.assets import TimelineAssetStore
+
+
+def compact_reaction_history(text: str) -> str:
+    """Read both semantic reaction facts and older stored reaction prompts."""
+    if "\nReason: " in text and "React naturally to this game event:" in text:
+        text = text.rsplit("\nReason: ", 1)[1]
+    elif "\nEvents, oldest to newest:\n" in text:
+        text = text.rsplit("\nEvents, oldest to newest:\n", 1)[1]
+        text = re.sub(r"(?m)^\d+\. ", "", text)
+    elif "React naturally to this game event:\n" in text:
+        text = text.rsplit("React naturally to this game event:\n", 1)[1]
+    elif "--- UNITY RUNTIME RULES ---" in text:
+        return ""
+    text = historical_dialogue_observation(text) or text
+    text = " ".join(text.split())
+    return text if len(text) <= 1000 else text[:999].rstrip() + "…"
 
 
 def semantic_message(message: dict) -> dict:
@@ -367,8 +384,25 @@ class ConversationTimeline:
             {*turn.input_event_ids, turn.trigger_id, *turn.consumed_event_ids}
             if turn else set()
         )
-        messages = {message["timeline_event_id"]: message for message in character_messages(known_events, character_id)
-                    if message["timeline_event_id"] not in excluded}
+        observed_facts = {
+            known.event.payload.to_dict().get("description")
+            for known in known_events if known.event.kind is EventKind.UNITY_EVENT
+            and known.event.event_id not in excluded
+            and isinstance(known.event.payload.to_dict().get("description"), str)
+        }
+        messages = {}
+        for message in character_messages(known_events, character_id):
+            event_id = message["timeline_event_id"]
+            if event_id in excluded:
+                continue
+            text = message.get("content")
+            if message.get("role") == "system" and isinstance(text, str) and text.startswith((
+                    "React naturally to this game event:", "Several game events occurred while your previous reply")):
+                summary = compact_reaction_history(text)
+                if not summary or summary in observed_facts:
+                    continue
+                message = {**message, "role": "event", "content": f"[Event] {summary}"}
+            messages[event_id] = message
         facts = {
             EventKind.UNITY_EVENT, EventKind.GAME_STARTED, EventKind.GAME_ACTION, EventKind.GAME_ENDED,
             EventKind.CHARACTER_JOINED, EventKind.CHARACTER_LEFT, EventKind.PLAYER_INACTIVE,
@@ -381,7 +415,17 @@ class ConversationTimeline:
             description = payload.get("description") or payload.get("name") or event.kind.value
             if event.kind is EventKind.UNITY_EVENT and isinstance(description, str):
                 description = historical_dialogue_observation(description) or description
+                if payload.get("name") == "react":
+                    description = compact_reaction_history(description)
+                    if not description:
+                        continue
             details = {key: value for key, value in payload.items() if key not in {"description", "name"}}
+            if event.kind is EventKind.UNITY_EVENT:
+                fact = description if description else details.get("data") or event.kind.value
+                description = str(fact)
+                description = description if len(description) <= 1000 else description[:999].rstrip() + "…"
+                if payload.get("description"):
+                    details.pop("data", None)
             from domain.timeline import JsonDocument
             # Compact marker: the row role already says "event", so the long
             # "[Past session event: UnityEvent]" prefix only spent tokens. The

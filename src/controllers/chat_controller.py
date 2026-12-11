@@ -730,9 +730,11 @@ class ChatController(ChatService, GenerationActivityService):
 
             from core.tv_observation import normalize_tv_observation, tv_observation_part, format_tv_observation
             tv_observation = normalize_tv_observation((game_state or {}).get("tv_observation"))
-            displayed_system_input = system_input
+            displayed_system_input = (game_state or {}).get("_reaction_history", system_input)
+            if effective_event_type == "react" and timeline_event_id:
+                displayed_system_input = ""  # The observed event is already in the timeline.
             if tv_observation:
-                displayed_system_input = (system_input or "").replace(format_tv_observation(tv_observation), "").strip()
+                displayed_system_input = (displayed_system_input or "").replace(format_tv_observation(tv_observation), "").strip()
                 if effective_event_type == "react":
                     displayed_system_input = ""
             if displayed_system_input and eff_policy.echo_to_ui and image_source != "mita_camera":

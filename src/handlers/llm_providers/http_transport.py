@@ -91,6 +91,21 @@ def resolve_httpx_timeout(req: LLMRequestLike, *, payload_size_bytes: int = 0) -
     ).to_httpx()
 
 
+def _redact_request_media(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: ("[media omitted]" if (
+                key == "data" and ("mime_type" in value or "mimeType" in value or value.get("type") == "base64")
+            ) else _redact_request_media(item))
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_request_media(item) for item in value]
+    if isinstance(value, str) and value.startswith("data:") and ";base64," in value:
+        return value.split(";base64,", 1)[0] + ";base64,[media omitted]"
+    return value
+
+
 class LLMHttpClient:
     def __init__(
         self,
@@ -144,6 +159,8 @@ class LLMHttpClient:
         )
         options = {} if follow_redirects is None else {'follow_redirects': follow_redirects}
         response = self._http_client.send(request, stream=True, **options)
+        if req.extra.get("context_snapshot_id"):
+            req.extra["_provider_request_body"] = _redact_request_media(json.loads(request.content))
         record_response_headers_received(req)
         register_cancellable_resource(req, response)
         if not stream:

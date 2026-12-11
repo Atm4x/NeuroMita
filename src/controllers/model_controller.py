@@ -1577,7 +1577,8 @@ class ModelController(GenerationService, ModelStateService):
         ):
             prompt_set_path = getattr(char, "base_data_path", None)
             with perf_span(trace_id, "generation.rag"), _timeline_effect_scope(self) if exact else nullcontext():
-                rag_context = self.process_rag(char_id, system_input, user_input, prompt_set_path=prompt_set_path)
+                rag_input = (request.game_state or {}).get("_reaction_history", system_input)
+                rag_context = self.process_rag(char_id, rag_input, user_input, prompt_set_path=prompt_set_path)
         if request.cancellation is not None:
             request.cancellation.raise_if_cancelled()
 
@@ -1592,11 +1593,14 @@ class ModelController(GenerationService, ModelStateService):
             except Exception as _core_err:
                 logger.warning(f"[{char_id}] core-memory trigger check failed (ignored): {format_exception(_core_err)}")
 
-        game_state = {} if exact else (
-            copy.deepcopy(request.game_state)
-            if request.game_state
-            else self._get_game_state_for_character(char_id)
-        )
+        if exact:
+            exact_context = (request.game_state or {}).get("exact_gameplay_context")
+            game_state = {"exact_gameplay_context": exact_context} if exact_context else {}
+        else:
+            game_state = (
+                copy.deepcopy(request.game_state) if request.game_state
+                else self._get_game_state_for_character(char_id)
+            )
 
         # World lore is character-specific. Resolve it on this request's
         # private snapshot so concurrent Mita generations cannot leak one

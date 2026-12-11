@@ -2016,6 +2016,9 @@ class HistoryController(HistoryService):
         tv_contexts = {format_tv_observation(m.get("tv_observation")) for m in messages if isinstance(m, dict) and m.get("tv_observation")}
         tv_contexts.discard("")
         owner_id = str(getattr(character, "char_id", "") or "")
+        owner_name = owner_id
+        if owner_id.startswith("hc_actor_") and (template_id := getattr(character, "template_id", None)):
+            owner_name = getattr(character, "display_name", "") or template_id
         gap_threshold = self._time_gap_marker_threshold_seconds()
         previous_at: Optional[datetime.datetime] = None
         out: List[Dict[str, Any]] = []
@@ -2056,6 +2059,10 @@ class HistoryController(HistoryService):
 
             speaker = str(m.get("speaker") or m.get("sender") or ("Player" if role == "user" else owner_id) or "Player")
             target = str(m.get("target") or "Player")
+            if speaker == owner_id:
+                speaker = owner_name
+            if target == owner_id:
+                target = owner_name
 
             # Маркер только перед репликой игрока/событием: в сообщениях Миты
             # служебный тег учил бы модель писать такие теги в своём ответе.

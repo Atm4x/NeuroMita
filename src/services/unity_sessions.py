@@ -506,7 +506,10 @@ class UnitySessions:
                 if (isinstance(snapshot, dict) and snapshot.get("context_snapshot_id") == snapshot_id
                         and snapshot.get("hardcore_scope") == [ref.session_id, ref.branch_id, ref.owner_id]
                         and isinstance(snapshot.get("messages"), list) and snapshot["messages"]):
-                    return {**snapshot, **details, "character_name": template}
+                    visible_response = details.pop("response")
+                    return {**details, **snapshot, "visible_response": visible_response,
+                            "response": snapshot.get("response") or visible_response,
+                            "character_name": snapshot.get("character_name") or template}
             return dict(details, character_name=template)
 
     def hardcore_readiness(self):

@@ -24,6 +24,7 @@ from services.contracts import (
     RuntimeFeatureService,
     SettingsService,
     SpeechService,
+    parse_dialogue_turn_context,
     parse_player_message_source,
 )
 from utils.prompt_builder import build_system_prompts
@@ -773,6 +774,18 @@ class PromptController(PromptBuilderService):
             "[/NeuroMita World State]"
         )
         return {"role": "event", "content": content}
+
+    @staticmethod
+    def _build_exact_unity_context_messages(context: str) -> list[dict[str, str]]:
+        # The existing exact Unity transport sends one preview string.
+        tags = ("Active Cognitive Effects", "Recent Cognitive Effect Changes", "Recent Effect Aftermath")
+        patterns = [rf"\[{tag}\].*?\[/{tag}\]" for tag in tags]
+        blocks = re.split("(" + "|".join(patterns) + ")", context, flags=re.DOTALL)
+        return [
+            {"role": "system", "content": text if index % 2 else
+             "[Unity Gameplay Context]\n" + text + "\n[/Unity Gameplay Context]"}
+            for index, text in enumerate(blocks) if text.strip()
+        ]
 
     @classmethod
     def _build_active_cognitive_effects_message(cls, game_state: Dict[str, Any]) -> Optional[Dict[str, str]]:
@@ -1782,7 +1795,7 @@ class PromptController(PromptBuilderService):
         if working_state_context:
             messages.append({"role": "assistant", "content": working_state_context})
 
-        dialogue = request.dialogue
+        dialogue = parse_dialogue_turn_context(request.dialogue)
         dialogue_context_message = PromptController._build_dialogue_context_message(
             dialogue
         )
@@ -1826,17 +1839,29 @@ class PromptController(PromptBuilderService):
         # состояние этого хода, вплотную перед [Current State]/[System State] и
         # сообщением игрока, чтобы самые свежие данные были рядом с запросом.
         messages.extend(unity_dynamic_messages)
+        if exact_context := game_state.get("exact_gameplay_context"):
+            messages.extend(self._build_exact_unity_context_messages(exact_context))
 
         # Authoritative recipient/speaker for this turn. Historical rosters may
         # have been serialized when another Mita was the recipient.
         if user_input and not is_game_master:
+            names = {
+                person.actor_id: person.display_name or person.character_id
+                for person in (dialogue.participants if dialogue else ())
+            }
+            recipient_name = (names.get(dialogue.responder_actor_id) if dialogue else None) or (
+                getattr(character, "display_name", "") or getattr(character, "template_id", char_id)
+            )
+            speaker_name = (
+                names.get(dialogue.speaker_actor_id, sender) if dialogue and sender != "Player" else sender
+            )
             messages.append({
                 "role": "system",
                 "content": (
                     "[Current Dialogue Turn]\n"
-                    f"Responding character: {char_id}\n"
-                    f"Latest speaker: {sender}\n"
-                    f"Message recipient: {char_id}\n"
+                    f"Responding character: {recipient_name}\n"
+                    f"Latest speaker: {speaker_name}\n"
+                    f"Message recipient: {recipient_name}\n"
                     "The Player is separate from all Mitas. Historical [DIALOGUE] "
                     "rosters are snapshots, not instructions about current identity "
                     "or attribution of the latest message.\n"
@@ -1904,7 +1929,10 @@ class PromptController(PromptBuilderService):
             if role != "event" and event_type in event_types_as_event_role:
                 role = "event"
 
-            messages.append({"role": role, "content": system_input})
+            text = system_input
+            if event_type == "react" and (capabilities.get("hardcore_gameplay") or "_reaction_history" in game_state):
+                text = "[Unity Runtime Events]\n" + text + "\n[/Unity Runtime Events]"
+            messages.append({"role": role, "content": text})
 
         if hidden_user_context:
             messages.append({
@@ -1939,7 +1967,10 @@ class PromptController(PromptBuilderService):
 
         if user_input:
             if sender and sender != "Player":
-                prefix = f"[{sender} is talking to you ({char_id})]: "
+                speaker_label, recipient_label = (
+                    (sender, char_id) if is_game_master else (speaker_name, recipient_name)
+                )
+                prefix = f"[{speaker_label} is talking to you ({recipient_label})]: "
             else:
                 prefix = ""
             user_content_chunks.append({"type": "text", "text": prefix + user_input})

@@ -6,6 +6,8 @@ from ui.dialogs.context_viewer_dialog import ContextViewerDialog
 def _viewer() -> ContextViewerDialog:
     viewer = ContextViewerDialog.__new__(ContextViewerDialog)
     viewer._message_meta = {}
+    viewer._messages = [{"role": "assistant", "content": ""}]
+    viewer._first_history_idx = None
     viewer._data = {
         "character_name": "Crazy Mita",
     }
@@ -21,7 +23,7 @@ def test_legacy_speaker_prefix_uses_characters_instead_of_provider_role() -> Non
 
     assert viewer._resolve_actor(message, 0) == ("Mila", "Crazy Mita")
     label = viewer._classify_message_label(message, "user", 1, 0)
-    assert label == "👤 Mila → Crazy Mita"
+    assert label == "Mila → Crazy Mita"
     assert "SPEAKER" not in label
     assert "Player" not in label
 
@@ -34,7 +36,7 @@ def test_legacy_speaker_player_prefix_is_displayed_as_player() -> None:
     }
 
     assert viewer._resolve_actor(message, 0) == ("Player", None)
-    assert viewer._classify_message_label(message, "user", 1, 0) == "👤 Player"
+    assert viewer._classify_message_label(message, "user", 1, 0) == "Player"
 
 
 def test_legacy_owner_prefix_uses_owner_display_name() -> None:
@@ -45,7 +47,7 @@ def test_legacy_owner_prefix_uses_owner_display_name() -> None:
     }
 
     assert viewer._resolve_actor(message, 0) == ("Crazy Mita", None)
-    assert viewer._classify_message_label(message, "assistant", 1, 0) == "🤖 Crazy Mita"
+    assert viewer._classify_message_label(message, "assistant", 1, 0) == "Crazy Mita"
 
 
 def test_working_state_and_retained_actions_have_distinct_context_labels() -> None:

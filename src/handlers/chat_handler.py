@@ -69,11 +69,20 @@ def _context_snapshot_paths(context_snapshot_id: str = "", *, hardcore: bool = F
 def _write_context_record(record: Dict[str, Any], context_snapshot_id: str = "") -> None:
     import json
     import os
+    from tempfile import NamedTemporaryFile
 
-    for path in _context_snapshot_paths(context_snapshot_id, hardcore=bool(record.get("hardcore_scope"))):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump(record, handle, ensure_ascii=False, indent=2)
+    for path in reversed(_context_snapshot_paths(context_snapshot_id, hardcore=bool(record.get("hardcore_scope")))):
+        folder = os.path.dirname(path)
+        os.makedirs(folder, exist_ok=True)
+        tmp_path = None
+        try:
+            with NamedTemporaryFile(dir=folder, mode="w", encoding="utf-8", delete=False) as handle:
+                tmp_path = handle.name
+                json.dump(record, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, path)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
 
 
 def _save_last_request_context(req, character_name: str = "") -> None:
@@ -145,6 +154,8 @@ def _save_last_response_context(req, response: LLMResponse, *, raw_response_text
             }
         if scope:
             record["hardcore_scope"] = scope
+        if "_provider_request_body" in extra_raw:
+            record["provider_request_body"] = extra_raw["_provider_request_body"]
         usage = getattr(response, "usage", None)
         record.update({
             "response_timestamp": datetime.now(tz=timezone.utc).isoformat(),
@@ -370,10 +381,11 @@ class ChatModel:
                 req.extra["openrouter_tail_system_to_user"] = bool(
                     (preset_settings.openrouter_routing or {}).get("tail_system_to_user", True)
                 )
-                session_id = build_openrouter_session_id(
-                    str(context_character_id or ""),
-                    str(context_character_name or ""),
-                )
+                routing_id = str(context_character_id or "")
+                if hardcore_context_scope:
+                    scope_key = ":".join(hardcore_context_scope)
+                    routing_id = uuid.uuid5(uuid.NAMESPACE_URL, f"neuromita:hardcore:{scope_key}").hex
+                session_id = build_openrouter_session_id(routing_id, str(context_character_name or ""))
                 if session_id:
                     req.extra["openrouter_session_id"] = session_id
             _last_req[0] = req
