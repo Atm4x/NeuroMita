@@ -400,9 +400,12 @@ def test_hardcore_chat_can_read_and_refresh_but_cannot_send_or_clear(app):
     actions.clear_chat.assert_not_called()
     panel._refresh_history()
     assert isinstance(vm.dispatch.call_args.args[0], ChatRefreshHardcore)
-    panel.render(replace(vm.state, hardcore_active=True))
-    assert not panel._sandbox_mode.isEnabled()
-    panel.render(replace(vm.state, can_send=True))
+    panel.render(replace(vm.state, hardcore_active=True, hardcore_selected=True))
+    assert panel._sandbox_mode.isEnabled()
+    panel._sandbox_mode.click()
+    assert vm.dispatch.call_args.args[0] == ChatModeSelected(False)
+    assert panel._composer.isHidden()  # a click does not grant writes before projection changes
+    panel.render(replace(vm.state, hardcore_active=True, can_send=True))
     assert panel._composer.isVisible() and panel._hardcore_chat.isHidden()
     assert panel._hardcore_chat.message_count() == 0
     panel.close()
