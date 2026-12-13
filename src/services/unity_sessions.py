@@ -247,7 +247,9 @@ class UnitySessions:
             else:
                 self.runtime.state.recovered()
 
-    def _end_hardcore(self, operation_id, request):
+    def _end_hardcore(self, operation_id, request, *, reset=False):
+        if reset != operation_id.startswith("hardcore-reset-"):
+            raise InvalidTimelineOperation("Invalid Hardcore end operation identity")
         session_id = self._identity(request.get("session_id"))
         branch_id = self._identity(request.get("expected_branch_id"))
         branch = self.runtime.repository.get_branch(branch_id)
@@ -260,12 +262,17 @@ class UnitySessions:
         if policy["ended_event_id"] or self.store.pending(self.runtime.workspace_name):
             raise TimelineConflict("That Ironman run is already closed or there is a pending transition")
         with self.runtime.state.exclusive():
-            if self.runtime.selection.branch_id != branch_id or self.runtime.state.poisoned:
-                raise TimelineConflict("Only the active Ironman run can be closed")
+            is_active = self.runtime.selection.branch_id == branch_id
+            if self.runtime.state.poisoned or (not reset and not is_active):
+                raise TimelineConflict("The selected Ironman run cannot be closed right now")
+            if reset and self.store.open_hardcore(self.runtime.workspace_name) != session_id:
+                raise TimelineConflict("Only the current open Ironman run can be reset")
             self.store.close_hardcore(session_id, self.runtime.workspace_name, operation_id)
-            self.runtime.state.invalidate()
-            self.runtime.state.poison("The Ironman run has ended")
-        self.runtime.cancel_active_turns("The Ironman run has ended")
+            if is_active:
+                self.runtime.state.invalidate()
+                self.runtime.state.poison("The Ironman run has ended")
+        if is_active:
+            self.runtime.cancel_active_turns("The Ironman run has ended")
         return response
 
     def _actor_memory_run(self, session_id, branch_id, *, active=True):
@@ -408,8 +415,8 @@ class UnitySessions:
                 self.store.rename(identity, self._name(request.get("name")))
                 return self.catalog()
             operation_id = self._identity(request.get("operation_id"))
-            if command == "hardcore_end":
-                return self._end_hardcore(operation_id, request)
+            if command in {"hardcore_end", "hardcore_reset"}:
+                return self._end_hardcore(operation_id, request, reset=command == "hardcore_reset")
             if command == "hardcore_actor_death":
                 session_id = request.get("session_id")
                 branch_id = request.get("expected_branch_id")
@@ -483,6 +490,11 @@ class UnitySessions:
         if not self.direct_text_preview:
             return False
         try:
+            if self._ended_session(branch.session_id):
+                # The ended source admits no actor turns. Bootstrap verifies the
+                # storage schema used to create the next, independent run.
+                return (self.runtime.selection.branch_id == branch.branch_id and
+                        self.store.exact_actor_storage_ready(branch.session_id))
             with self.runtime.state.access():
                 return (self.runtime.selection.branch_id == branch.branch_id and
                         self.store.exact_actor_storage_ready(branch.session_id))
@@ -629,7 +641,8 @@ class UnitySessions:
             "active_mode": "hardcore" if policy else "sandbox",
             "active_game_over": bool(policy and policy["ended_event_id"]),
             "critical_pending": bool(self.store.pending(self.runtime.workspace_name) or
-                (policy and self.store.has_pending_actor_deaths(branch.session_id))),
+                (policy and not policy["ended_event_id"] and
+                 self.store.has_pending_actor_deaths(branch.session_id))),
             "memory_state": "ready" if self._direct_preview_memory_ready(branch) else "unknown",
             "provider": self.provider_health() if self.provider_health is not None else {
                 "state": "unknown", "reason_code": "no_authoritative_evidence",
@@ -646,8 +659,14 @@ class UnitySessions:
                        game_mode="hardcore" if self.store.hardcore_policy(branch.session_id) else "sandbox",
                        game_over=self._ended_session(branch.session_id),
                        checkpoints=self.store.checkpoints(branch.branch_id))
+            if row["game_over"]:
+                policy = self.store.hardcore_policy(branch.session_id)
+                end_id = policy["ended_event_id"]
+                if end_id.startswith("hardcore-reset-"):
+                    row["hardcore_reset_id"] = end_id
             branches.append(row)
-        return {"branches": branches, "hardcore_version": 1, "hardcore_actor_identity_version": 1,
+        return {"branches": branches, "hardcore_version": 1, "hardcore_run_reset_version": 1,
+                "hardcore_actor_identity_version": 1,
                 "hardcore_actor_reset_version": 1, "active_branch_id": self.runtime.selection.branch_id,
                 "pending": self.store.pending(self.runtime.workspace_name)}
 

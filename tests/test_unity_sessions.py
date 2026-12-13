@@ -312,6 +312,48 @@ class UnitySessionTests(unittest.TestCase):
             self.prepare("reload-ended", "resume", target_branch_id=hardcore)
         self.assertEqual(end("death-one"), receipt, "Delayed resend must not affect the new game")
 
+    def test_reset_active_hardcore_allows_new_pristine_run_with_direct_preview(self):
+        self.service.direct_text_preview = True
+        self.prepare_hardcore("iron-start")
+        run = self.finish("iron-start")
+        branch = run["target_branch_id"]
+        old_session = run["target_session_id"]
+        archive = self.store.checkpoints(branch)[0]
+        self.cell.value = "private old state"
+        reset = dict(operation_id="hardcore-reset-first", expected_branch_id=branch, session_id=old_session)
+        with self.assertRaises(InvalidTimelineOperation):
+            self.call("hardcore_reset", **dict(reset, session_id="wrong-session"))
+        receipt = self.call("hardcore_reset", **reset)
+        catalog = self.call("catalog")
+        row = next(row for row in catalog["branches"] if row["branch_id"] == branch)
+        self.assertEqual(row["hardcore_reset_id"], receipt["ended_event_id"])
+        self.assertTrue(row["game_over"])
+        self.assertEqual(self.call("hardcore_readiness")["memory_state"], "ready")
+        with self.assertRaises(StateUnavailable):
+            self.runtime.capture()
+        self.prepare_hardcore("iron-next", snapshot=archive["snapshot"])
+        new_run = self.finish("iron-next")
+        self.assertNotEqual(new_run["target_session_id"], old_session)
+        self.assertEqual(self.cell.value, "pristine")
+        self.assertEqual(self.call("hardcore_reset", **reset), receipt)
+        self.assertEqual(self.store.open_hardcore("desktop"), new_run["target_session_id"])
+
+    def test_reset_inactive_hardcore_preserves_active_sandbox(self):
+        sandbox = self.runtime.selection.branch_id
+        self.cell.value = "keep this Sandbox"
+        self.prepare_hardcore("iron-start")
+        run = self.finish("iron-start")
+        self.prepare("back-to-sandbox", "resume", target_branch_id=sandbox)
+        self.finish("back-to-sandbox")
+        self.call("hardcore_reset", operation_id="hardcore-reset-inactive",
+                  expected_branch_id=run["target_branch_id"], session_id=run["target_session_id"])
+        self.assertIsNone(self.store.open_hardcore("desktop"))
+        self.assertEqual(self.runtime.selection.branch_id, sandbox)
+        self.assertEqual(self.cell.value, "keep this Sandbox")
+        self.runtime.capture()
+        with self.assertRaises(InvalidTimelineOperation):
+            self.prepare("resume-reset", "resume", target_branch_id=run["target_branch_id"])
+
     def test_closed_ironman_can_switch_to_sandbox_without_copying_any_closed_state(self):
         sandbox = self.runtime.selection.branch_id
         self.cell.value = "sandbox data"
