@@ -214,6 +214,128 @@ class UnitySessionTests(unittest.TestCase):
         self.assertEqual(self.cell.value, "private ironman only")
         self.assertEqual(self.runtime.selection.branch_id, hardcore)
 
+    def test_sandbox_selection_activates_existing_branch_at_later_head_and_preserves_progress(self):
+        sandbox = self.runtime.timeline.branch
+        self.cell.value = "sandbox saved"
+        self.prepare("sandbox-save")
+        self.finish("sandbox-save")
+        self.prepare_hardcore("iron-start", **self.menu_source("sandbox-save"))
+        hardcore = self.finish("iron-start")["target_branch_id"]
+
+        later = SessionTimeline(self.runtime.repository, sandbox.branch_id).publish(
+            EventKind.SESSION_NOTE, {"content": "later Sandbox history"}, key="desktop-later",
+        )
+        self.cell.value = "hardcore saved"
+        self.prepare("hardcore-save")
+        self.finish("hardcore-save")
+        hardcore_head = self.runtime.repository.get_branch(hardcore).head_sequence
+
+        selected = self.prepare("select-sandbox", "select_branch", target_branch_id=sandbox.branch_id,
+                                expected_target_session_id=sandbox.session_id, **self.menu_source("hardcore-save"))
+        self.assertEqual(selected["selection_style"], "existing_branch")
+        self.assertEqual(selected["unity_world"], "preserve")
+        self.assertEqual(self.runtime.selection.branch_id, hardcore)
+        self.assertEqual(self.cell.value, "hardcore saved")
+        self.finish("select-sandbox")
+        self.assertEqual(self.runtime.selection.branch_id, sandbox.branch_id)
+        self.assertEqual(self.cell.value, "sandbox saved")
+        self.assertEqual(self.runtime.timeline.branch.head_sequence, later.sequence)
+        self.assertEqual(self.runtime.repository.get_branch(hardcore).head_sequence, hardcore_head)
+
+        self.cell.value = "sandbox progressed again"
+        self.prepare("sandbox-progress")
+        self.finish("sandbox-progress")
+        self.prepare("return-hardcore", "resume", target_branch_id=hardcore)
+        self.finish("return-hardcore")
+        self.assertEqual(self.cell.value, "hardcore saved")
+        self.assertEqual(self.runtime.selection.branch_id, hardcore)
+
+        self.prepare("select-progressed-sandbox", "select_branch", target_branch_id=sandbox.branch_id,
+                     expected_target_session_id=sandbox.session_id, **self.menu_source("return-hardcore"))
+        self.finish("select-progressed-sandbox")
+        self.assertEqual(self.cell.value, "sandbox progressed again")
+        self.assertEqual(self.runtime.selection.branch_id, sandbox.branch_id)
+
+    def test_legacy_confirmed_menu_resume_to_sandbox_is_upgraded_to_branch_selection(self):
+        sandbox = self.runtime.timeline.branch
+        self.cell.value = "sandbox state"
+        self.prepare("sandbox-save")
+        self.finish("sandbox-save")
+        self.prepare_hardcore("iron-start", **self.menu_source("sandbox-save"))
+        self.finish("iron-start")
+        self.cell.value = "hardcore state"
+        self.prepare("hardcore-save")
+        self.finish("hardcore-save")
+        later = SessionTimeline(self.runtime.repository, sandbox.branch_id).publish(
+            EventKind.SESSION_NOTE, {"content": "history after old checkpoint"}, key="desktop-legacy",
+        )
+        legacy = self.prepare("legacy-to-sandbox", "resume", target_branch_id=sandbox.branch_id,
+                              **self.menu_source("hardcore-save"))
+        self.assertEqual(legacy["kind"], "resume")
+        self.assertNotIn("selection_style", legacy)
+
+        self.restart()
+        committed = self.finish("legacy-to-sandbox")
+        self.assertEqual(committed["selection_style"], "existing_branch")
+        self.assertEqual(committed["unity_world"], "preserve")
+        self.assertEqual(self.runtime.selection.branch_id, sandbox.branch_id)
+        self.assertEqual(self.cell.value, "sandbox state")
+        self.assertEqual(self.runtime.timeline.branch.head_sequence, later.sequence)
+
+    def test_sandbox_selection_rejects_later_presence_changes_without_suspending_source(self):
+        sandbox = self.runtime.timeline.branch
+        self.cell.value = "sandbox state"
+        self.prepare("sandbox-save")
+        self.finish("sandbox-save")
+        self.prepare_hardcore("iron-start", **self.menu_source("sandbox-save"))
+        hardcore = self.finish("iron-start")["target_branch_id"]
+        self.cell.value = "hardcore state"
+        self.prepare("hardcore-save")
+        self.finish("hardcore-save")
+        SessionTimeline(self.runtime.repository, sandbox.branch_id).join("A", key="later-join")
+
+        with self.assertRaisesRegex(InvalidTimelineOperation, "presence differs"):
+            self.prepare("select-stale", "select_branch", target_branch_id=sandbox.branch_id,
+                         expected_target_session_id=sandbox.session_id, **self.menu_source("hardcore-save"))
+        self.assertIsNone(self.store.pending("desktop"))
+        self.assertFalse(self.runtime.state.poisoned)
+        self.assertEqual(self.runtime.selection.branch_id, hardcore)
+        self.assertEqual(self.cell.value, "hardcore state")
+
+    def test_sandbox_selection_preserves_exact_hardcore_actors_and_later_overlays(self):
+        sandbox = self.runtime.selection.branch_id
+        self.cell.value = "sandbox state"
+        self.prepare("sandbox-save")
+        self.finish("sandbox-save")
+        self.prepare_hardcore("iron-start", **self.menu_source("sandbox-save"))
+        run = self.finish("iron-start")
+        hardcore, session = run["target_branch_id"], run["target_session_id"]
+        self.cell.value = "hardcore state"
+        self.prepare("hardcore-save")
+        self.finish("hardcore-save")
+        actor = self.service.bind_actor_memory(session, hardcore, "exact_a", "Kind")
+        exact = self.runtime.timeline.publish(
+            EventKind.CHARACTER_MESSAGE, {"content": "later exact memory"}, actor_id=actor.owner_id,
+            observers=(actor.owner_id,), key="exact-later-memory",
+        )
+        hardcore_head = self.runtime.timeline.branch.head_sequence
+
+        self.prepare("select-sandbox", "select_branch", target_branch_id=sandbox,
+                     expected_target_session_id=self.runtime.repository.get_branch(sandbox).session_id,
+                     **self.menu_source("hardcore-save"))
+        self.finish("select-sandbox")
+        self.assertEqual(self.cell.value, "sandbox state")
+        self.assertEqual(self.store.actor_memory(session, "exact_a")["epoch"], actor.epoch)
+        self.assertEqual(self.runtime.repository.get_event(hardcore, exact.event_id).sequence, exact.sequence)
+
+        self.prepare("return-hardcore", "resume", target_branch_id=hardcore)
+        self.finish("return-hardcore")
+        self.assertEqual(self.runtime.selection.branch_id, hardcore)
+        self.assertEqual(self.cell.value, "hardcore state")
+        self.assertEqual(self.runtime.timeline.branch.head_sequence, hardcore_head)
+        self.assertEqual(self.service.bind_actor_memory(session, hardcore, "exact_a", "Kind"), actor)
+        self.assertEqual(self.runtime.repository.get_event(hardcore, exact.event_id), exact)
+
     def test_ironman_rejects_fork_old_reconnect_and_direct_restore_paths(self):
         self.prepare_hardcore("iron-start")
         run = self.finish("iron-start")

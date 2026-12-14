@@ -685,7 +685,7 @@ class UnitySessions:
             if request.get("expected_branch_id") != source.branch_id:
                 raise TimelineConflict("The active Python branch differs from Unity")
             kind = request.get("kind")
-            if kind not in {"checkpoint", "fork", "resume", "new_session", "hardcore_new"}:
+            if kind not in {"checkpoint", "fork", "resume", "new_session", "hardcore_new", "select_branch"}:
                 raise InvalidTimelineOperation("Unsupported transition kind")
             snapshot = self._snapshot(request.get("snapshot"))
             source_kind = request.get("source_kind")
@@ -697,7 +697,7 @@ class UnitySessions:
                                             request.get("runtime_events", {}) != {}):
                 raise InvalidTimelineOperation("Menu sources cannot import legacy state or ingest runtime events")
             if source_kind == "confirmed_menu_archive":
-                if kind not in {"hardcore_new", "resume"} or source_ended:
+                if kind not in {"hardcore_new", "resume", "select_branch"} or source_ended:
                     raise InvalidTimelineOperation("Only an active menu archive can switch an open run")
                 if request.get("expected_source_session_id") != source.session_id:
                     raise TimelineConflict("The menu archive belongs to another source session")
@@ -710,7 +710,7 @@ class UnitySessions:
                     raise TimelineConflict("The Sandbox already has a joint or legacy source")
                 if request.get("expected_source_session_id") != source.session_id:
                     raise TimelineConflict("The unopened menu belongs to another source session")
-            if source_ended and not (kind == "hardcore_new" or
+            if source_ended and not (kind in {"hardcore_new", "select_branch"} or
                 kind == "resume" and request.get("target_branch_id") and request["target_branch_id"] != source.branch_id):
                 raise InvalidTimelineOperation("The ended Ironman run cannot be played again")
             terminal_archive = self._terminal_archive(source.branch_id, snapshot) if source_ended else None
@@ -752,6 +752,15 @@ class UnitySessions:
             target_branch = source.branch_id
             target_session = source.session_id
             target = None
+            if kind == "select_branch":
+                selected = request.get("target_branch_id")
+                if not selected or selected == source.branch_id:
+                    raise InvalidTimelineOperation("Sandbox branch selection requires another existing branch")
+                selected_branch, target = self._sandbox_selection_target(
+                    selected, request.get("expected_target_session_id"),
+                )
+                target_branch = selected_branch.branch_id
+                target_session = selected_branch.session_id
             if kind in {"fork", "resume"}:
                 selected = request.get("target_branch_id") or source.branch_id
                 checkpoints = self.store.checkpoints(selected)
@@ -780,6 +789,9 @@ class UnitySessions:
                          "state": "preparing", "intent": intent, "kind": kind,
                          "source_branch_id": source.branch_id, "target_branch_id": target_branch,
                          "target_session_id": target_session, "source_snapshot": snapshot, "target": target}
+            if kind == "select_branch":
+                operation["selection_style"] = "existing_branch"
+                operation["unity_world"] = "preserve"
             if terminal_archive is not None:
                 operation["terminal_archive"] = terminal_archive
             if kind == "hardcore_new":
@@ -816,6 +828,45 @@ class UnitySessions:
             if legacy == "default" and branch.session_id not in self.store.names():
                 self.store.rename(branch.session_id, "Песочница")
         return operation
+
+    def _sandbox_selection_target(self, branch_id, expected_session_id=None):
+        branch = self.runtime.repository.get_branch(branch_id)
+        if expected_session_id is not None and expected_session_id != branch.session_id:
+            raise TimelineConflict("The selected Sandbox session changed")
+        if self.store.hardcore_policy(branch.session_id) is not None:
+            raise InvalidTimelineOperation("Hardcore worlds require explicit resume")
+        checkpoints = self.store.checkpoints(branch.branch_id)
+        if not checkpoints:
+            raise InvalidTimelineOperation("The selected Sandbox has no saved state")
+        checkpoint = checkpoints[0]
+        event = SessionTimeline(self.runtime.repository, branch.branch_id).event(checkpoint["checkpoint_id"])
+        snapshot = event.payload.to_dict().get("snapshot") if event.kind is EventKind.CHECKPOINT else None
+        if not isinstance(snapshot, dict):
+            raise InvalidTimelineOperation("The selected Sandbox state is not a full checkpoint")
+        presence = snapshot.get("presence")
+        if not isinstance(presence, list) or frozenset(presence) != SessionTimeline(
+                self.runtime.repository, branch.branch_id).present():
+            raise InvalidTimelineOperation("Snapshot presence differs from the selected world")
+        return branch, checkpoint
+
+    def _legacy_sandbox_menu_selection(self, operation):
+        target_session = operation.get("target_session_id")
+        return (operation.get("kind") == "resume" and
+                operation.get("source_kind") == "confirmed_menu_archive" and
+                target_session is not None and self.store.hardcore_policy(target_session) is None)
+
+    def _normalize_sandbox_selection(self, operation):
+        if operation.get("selection_style") == "existing_branch":
+            return True
+        if operation.get("kind") != "select_branch" and not self._legacy_sandbox_menu_selection(operation):
+            return False
+        branch, target = self._sandbox_selection_target(
+            operation["target_branch_id"], operation.get("target_session_id"),
+        )
+        operation.update(target_branch_id=branch.branch_id, target_session_id=branch.session_id,
+                         target=target, selection_style="existing_branch", unity_world="preserve")
+        self.store.put_operation(operation)
+        return True
 
     def _prepare_menu_archive(self, operation, request, source_branch):
         previous_id = self._identity(request.get("source_operation_id"))
@@ -868,6 +919,7 @@ class UnitySessions:
             return operation
         if operation["state"] not in {"prepared", "applying"}:
             raise TimelineConflict("Transition is not prepared")
+        self._normalize_sandbox_selection(operation)
         operation["state"] = "applying"
         self.store.put_operation(operation)
         try:
@@ -894,7 +946,10 @@ class UnitySessions:
         branch_id = operation["target_branch_id"]
         if self.runtime.selection.branch_id not in {operation["source_branch_id"], branch_id}:
             raise TimelineConflict("Selection differs from the pending transition")
-        if kind in {"checkpoint", "resume"}:
+        if operation.get("selection_style") == "existing_branch":
+            if self.runtime.selection.branch_id != branch_id:
+                self.restoration.activate_branch(branch_id, target["checkpoint_id"])
+        elif kind in {"checkpoint", "resume"}:
             is_hardcore = self.store.hardcore_policy(operation["target_session_id"]) is not None
             self.restoration.resume_branch(branch_id, target["checkpoint_id"],
                                            skip_unchanged=is_hardcore)
@@ -943,6 +998,7 @@ class UnitySessions:
                 self._ingest_events(operation)
         source = self.runtime.repository.get_branch(operation["source_branch_id"])
         if ("source" in operation and not operation.get("reconnect")
+                and operation.get("selection_style") != "existing_branch"
                 and operation.get("source_kind") != "confirmed_menu_archive"
                 and not self._ended_session(source.session_id)):
             self.restoration.resume_branch(operation["source_branch_id"], operation["source"]["checkpoint_id"])

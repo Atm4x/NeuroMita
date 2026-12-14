@@ -186,6 +186,31 @@ class SessionRestoration:
             source = SessionTimeline(self.runtime.repository, self.runtime.selection.branch_id)
             return self._transition(source, target, desired, states, skip_unchanged=skip_unchanged)
 
+    def activate_branch(self, branch_id: str, checkpoint_id: str) -> JsonDocument:
+        """Activate an existing branch without truncating or replaying its history.
+
+        A joint checkpoint owns the mutable participant state; later messages
+        belong to the branch timeline itself. Explicit snapshot restoration keeps
+        using resume_branch and its stricter forward-event fence.
+        """
+        if self.runtime.turn is not None:
+            raise InvalidTimelineOperation("Branch activation must run outside a model turn")
+        with self.runtime.state.exclusive():
+            self._admit_transition()
+            if self.journal.pending(self.runtime.workspace_name) is not None:
+                raise StateUnavailable("An unfinished restore must be recovered first")
+            target = SessionTimeline(self.runtime.repository, branch_id)
+            self._admit_branch_policy("select_branch", target=target.branch, checkpoint_id=checkpoint_id)
+            checkpoint = target.event(checkpoint_id)
+            if checkpoint.kind is not EventKind.CHECKPOINT:
+                raise InvalidTimelineOperation("Branch activation requires a full checkpoint")
+            desired = JsonDocument(checkpoint.payload.to_dict().get("snapshot"))
+            states = self._validate(desired)
+            if frozenset(desired.to_dict()["presence"]) != target.present():
+                raise InvalidTimelineOperation("Snapshot presence differs from the activated world")
+            source = SessionTimeline(self.runtime.repository, self.runtime.selection.branch_id)
+            return self._transition(source, target, desired, states)
+
     def restore(self, checkpoint_id: str, *, branch_id: str | None = None,
                 checkpoint_branch_id: str | None = None) -> JsonDocument:
         if self.runtime.turn is not None:
