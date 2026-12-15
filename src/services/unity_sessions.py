@@ -369,6 +369,8 @@ class UnitySessions:
         source_policy = self.store.hardcore_policy(source.session_id) if source is not None else None
         if not source_policy and not target_policy:
             return
+        if operation == "select_branch" and target_policy:
+            raise InvalidTimelineOperation("Hardcore worlds require explicit resume")
         if operation == "fork":
             raise InvalidTimelineOperation("Ironman runs cannot be forked")
         if target_policy and (target_policy["workspace"] != self.runtime.workspace_name
@@ -845,7 +847,7 @@ class UnitySessions:
             raise InvalidTimelineOperation("The selected Sandbox state is not a full checkpoint")
         presence = snapshot.get("presence")
         if not isinstance(presence, list) or frozenset(presence) != SessionTimeline(
-                self.runtime.repository, branch.branch_id).present():
+                self.runtime.repository, branch.branch_id).present(through=event.sequence):
             raise InvalidTimelineOperation("Snapshot presence differs from the selected world")
         return branch, checkpoint
 

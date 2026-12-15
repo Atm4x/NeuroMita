@@ -206,8 +206,8 @@ class SessionRestoration:
                 raise InvalidTimelineOperation("Branch activation requires a full checkpoint")
             desired = JsonDocument(checkpoint.payload.to_dict().get("snapshot"))
             states = self._validate(desired)
-            if frozenset(desired.to_dict()["presence"]) != target.present():
-                raise InvalidTimelineOperation("Snapshot presence differs from the activated world")
+            if frozenset(desired.to_dict()["presence"]) != target.present(through=checkpoint.sequence):
+                raise InvalidTimelineOperation("Snapshot presence differs from its checkpoint world")
             source = SessionTimeline(self.runtime.repository, self.runtime.selection.branch_id)
             return self._transition(source, target, desired, states)
 

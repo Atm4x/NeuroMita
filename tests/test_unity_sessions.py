@@ -282,7 +282,7 @@ class UnitySessionTests(unittest.TestCase):
         self.assertEqual(self.cell.value, "sandbox state")
         self.assertEqual(self.runtime.timeline.branch.head_sequence, later.sequence)
 
-    def test_sandbox_selection_rejects_later_presence_changes_without_suspending_source(self):
+    def test_sandbox_selection_keeps_later_presence_changes(self):
         sandbox = self.runtime.timeline.branch
         self.cell.value = "sandbox state"
         self.prepare("sandbox-save")
@@ -294,13 +294,12 @@ class UnitySessionTests(unittest.TestCase):
         self.finish("hardcore-save")
         SessionTimeline(self.runtime.repository, sandbox.branch_id).join("A", key="later-join")
 
-        with self.assertRaisesRegex(InvalidTimelineOperation, "presence differs"):
-            self.prepare("select-stale", "select_branch", target_branch_id=sandbox.branch_id,
-                         expected_target_session_id=sandbox.session_id, **self.menu_source("hardcore-save"))
-        self.assertIsNone(self.store.pending("desktop"))
-        self.assertFalse(self.runtime.state.poisoned)
-        self.assertEqual(self.runtime.selection.branch_id, hardcore)
-        self.assertEqual(self.cell.value, "hardcore state")
+        self.prepare("select-current", "select_branch", target_branch_id=sandbox.branch_id,
+                     expected_target_session_id=sandbox.session_id, **self.menu_source("hardcore-save"))
+        self.finish("select-current")
+        self.assertIn("A", self.runtime.timeline.present())
+        self.assertEqual(self.cell.value, "sandbox state")
+        self.assertNotEqual(self.runtime.selection.branch_id, hardcore)
 
     def test_sandbox_selection_preserves_exact_hardcore_actors_and_later_overlays(self):
         sandbox = self.runtime.selection.branch_id
