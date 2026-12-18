@@ -25,13 +25,7 @@ from services.contracts import (
     SpeechService,
     TelegramService,
 )
-from services.unity_sessions import DesktopSandboxScope, UnitySessions
-from services.conversation_timeline import ConversationTimeline
-from services.timeline_history_queries import message_content_text
-from managers.timeline_history_view import TimelineHistoryView
-from core.state_barrier import StateUnavailable
-from domain.timeline.errors import InvalidTimelineOperation, TimelineNotFound
-from domain.timeline import EventKind
+from services.desktop_access import desktop_history_only, desktop_sandbox_scope_current
 from utils import getTranslationVariant as _
 
 from .async_runner import dispatch_to_gui, run_async
@@ -126,7 +120,7 @@ class AppShellController:
             self._presentation.app.detach_backend()
 
     def load_history(self, *, request_id: str = "", character_id: str = "") -> None:
-        if getattr(self._view, "chat_history_only", False) is True:
+        if self._chat_history_only() and not getattr(self._view, "chat_scoped_sandbox_visible", False):
             return
         self._event_bus.emit(
             Events.Model.LOAD_HISTORY,
@@ -138,7 +132,7 @@ class AppShellController:
         )
 
     def load_more_history(self, *, character_id: str = "") -> None:
-        if getattr(self._view, "chat_history_only", False) is True:
+        if self._chat_history_only() and not getattr(self._view, "chat_scoped_sandbox_visible", False):
             return
         self._event_bus.emit(
             Events.Model.LOAD_MORE_HISTORY,
@@ -153,36 +147,6 @@ class AppShellController:
             return
         self._view.render_chat_cleared()
         self._event_bus.emit(Events.Chat.CLEAR_CHAT)
-
-    def update_desktop_sandbox_message(self, scope, view_guard, message_id, *, edit=False):
-        """Mutate only a card's original, still-current Sandbox projection."""
-        if (type(scope) is not DesktopSandboxScope or not isinstance(view_guard, tuple)
-                or len(view_guard) != 3 or view_guard[2] is not True
-                or view_guard != getattr(self._view, "chat_history_guard", None)
-                or getattr(self._view, "chat_history_only", False) is True
-                or scope.character_id != self.current_character_id()
-                or not isinstance(message_id, str) or not message_id):
-            return False, ""
-        sessions = services().get_optional(UnitySessions)
-        conversation = services().get_optional(ConversationTimeline)
-        if sessions is None or conversation is None:
-            return False, ""
-        try:
-            runtime = sessions.desktop_sandbox_runtime(scope)
-            with conversation.use_runtime(runtime), runtime.writing():
-                history = TimelineHistoryView(scope.character_id, None, conversation)
-                if not history.contains_message_id(message_id):
-                    return False, ""
-                if not edit:
-                    return history.delete_message(message_id), ""
-                message = conversation.find_message(message_id)
-                text = (message_content_text(message.payload.to_dict().get("content"))
-                        if message.kind is EventKind.PLAYER_MESSAGE else "")
-                if not text.strip():
-                    return False, ""
-                return history.delete_messages_from(message_id), text
-        except (InvalidTimelineOperation, StateUnavailable, TimelineNotFound):
-            return False, ""
 
     def _on_character_history_cleared(self, event) -> None:
         data = event.data or {}
@@ -224,10 +188,15 @@ class AppShellController:
         return f"{explicit}\n{draft}", True
 
     def _chat_history_only(self) -> bool:
-        if getattr(self._view, "chat_history_only", False) is True:
-            return True
-        sessions = services().get_optional(UnitySessions)
-        return sessions is not None and sessions.active_requires_exact_actor_memory()
+        return getattr(self._view, "chat_history_only", False) is True or desktop_history_only()
+
+    @staticmethod
+    def desktop_history_only() -> bool:
+        return desktop_history_only()
+
+    @staticmethod
+    def sandbox_scope_current(scope) -> bool:
+        return desktop_sandbox_scope_current(scope)
 
     def voice_autosend_ready(self) -> bool:
         """Можно ли прямо сейчас отправить накопленный в поле ввода голос."""
@@ -249,6 +218,8 @@ class AppShellController:
         trace_id: str | None = None,
         merge_input_from_entry: bool = False,
     ) -> bool:
+        if self._chat_history_only():
+            return False
         if not self.backend_ready:
             self._view.show_send_error(
                 self._backend_error
@@ -260,21 +231,6 @@ class AppShellController:
             return False
 
         route_guard = getattr(self._view, "chat_history_guard", None)
-        desktop_scope = None
-        if self._chat_history_only():
-            if (getattr(self._view, "chat_history_only", False) is True
-                    or not isinstance(route_guard, tuple) or len(route_guard) != 3 or route_guard[2] is not True):
-                return False
-            sessions = services().get_optional(UnitySessions)
-            if sessions is None or system_input or image_data:
-                return False
-            try:
-                desktop_scope = sessions.desktop_sandbox_scope(self.current_character_id())
-                with sessions.runtime.state.access():
-                    sessions.assert_desktop_sandbox_scope(desktop_scope)
-            except (InvalidTimelineOperation, StateUnavailable, TimelineNotFound):
-                self._view.show_send_error(_("Сессия Песочницы недоступна.", "Sandbox session is unavailable."))
-                return False
 
         from_entry = user_input is None
         clear_entry_after_send = False
@@ -292,22 +248,6 @@ class AppShellController:
         settings = use(SettingsService)
         staged_images = self._view.staged_images_snapshot()
         character_id = self.current_character_id()
-        if desktop_scope is not None:
-            if (not str(user_input or "").strip() or character_id != desktop_scope.character_id
-                    or staged_images or self._STAGE_COMMAND_RE.match(str(user_input or "").strip())):
-                self._view.show_send_error(
-                    _("Пока доступно только текстовое сообщение.", "Only plain text is currently supported."))
-                return False
-            req_id = uuid.uuid4().hex
-            if not self._view.start_desktop_sandbox_send(req_id, str(user_input or ""), route_guard):
-                return False
-            self._event_bus.emit(Events.Chat.SEND_MESSAGE, {
-                "user_input": str(user_input or ""), "character_id": character_id, "sender": "Player",
-                "player_message_source": PlayerMessageSource.APPLICATION.value, "req_id": req_id,
-                "desktop_sandbox_scope": desktop_scope, "desktop_chat_guard": route_guard,
-                "trace_id": trace_id,
-            })
-            return True
         if from_entry and self._handle_stage_command(user_input, character_id):
             if getattr(self._view, "user_entry", None) is not None:
                 self._view.user_entry.clear()
@@ -568,6 +508,8 @@ class AppShellController:
     def insert_debug_message(
         self, *, text: str, character_id: str, as_user: bool
     ) -> None:
+        if self._chat_history_only():
+            return
         self._event_bus.emit(
             Events.Chat.INSERT_SYSTEM_MESSAGE,
             {
@@ -578,11 +520,15 @@ class AppShellController:
         )
 
     def save_snapshot(self, character_id: str) -> None:
+        if self._chat_history_only():
+            return
         self._event_bus.emit(
             Events.Chat.SAVE_SNAPSHOT, {"character_id": str(character_id)}
         )
 
     def load_snapshot(self, *, file_path: str, character_id: str) -> None:
+        if self._chat_history_only():
+            return
         self._event_bus.emit(
             Events.Chat.LOAD_SNAPSHOT,
             {"file_path": str(file_path), "character_id": str(character_id)},

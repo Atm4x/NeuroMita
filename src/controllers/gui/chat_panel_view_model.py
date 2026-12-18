@@ -21,12 +21,14 @@ from services.contracts import (
     SpeechService,
 )
 from services.unity_sessions import UnitySessions
+from services.desktop_access import desktop_history_only
 from ui.widgets.chat_panel_presentation import (
     ChatHardcorePageRequested,
+    ChatHistorySelected,
+    ChatSandboxPerspectiveSelected,
     ChatHardcorePerspectiveSelected,
     ChatHardcoreReplyContextLoaded,
     ChatHardcoreReplyContextRequested,
-    ChatModeSelected,
     ChatRefreshHardcore,
     ChatCaptureScreenRequested,
     ChatClearStagedRequested,
@@ -46,7 +48,7 @@ from utils import _
 
 class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
     def __init__(self, *, host: Any, backend_ready: Callable[[], bool], parent=None) -> None:
-        super().__init__(ChatPanelState(), parent)
+        super().__init__(ChatPanelState(hardcore_active=desktop_history_only()), parent)
         self._host = host
         self._backend_ready = backend_ready
         self._settings = use(SettingsService)
@@ -103,14 +105,24 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             self.refresh()
             self._refresh_hardcore_view()
             return
-        if isinstance(intent, ChatModeSelected):
-            self._set_hardcore_view(intent.hardcore, self.state.hardcore_active,
-                                    sandbox_selected=not intent.hardcore)
+        if isinstance(intent, ChatHistorySelected):
+            active = desktop_history_only()
+            if active != self.state.hardcore_active or intent.hardcore != self.state.show_hardcore:
+                self._set_history_view(active, intent.hardcore)
             self._refresh_hardcore_view()
+            return
+        if isinstance(intent, ChatSandboxPerspectiveSelected):
+            if (self.state.show_scoped_sandbox and desktop_history_only()
+                    and intent.character_id in self.state.sandbox_history_characters
+                    and intent.character_id != self.state.sandbox_history_character):
+                self.update_state(
+                    sandbox_history_character=intent.character_id,
+                    mode_revision=self.state.mode_revision + 1,
+                )
             return
         if isinstance(intent, ChatHardcorePerspectiveSelected):
             owner_id = intent.owner_id
-            if (self.state.read_only and self.state.hardcore_owner != owner_id
+            if (self.state.show_hardcore and self.state.hardcore_owner != owner_id
                     and (not owner_id or owner_id in dict(self.state.hardcore_roster))):
                 self._hardcore_revision = None
                 self.update_state(
@@ -121,7 +133,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
                 self._refresh_hardcore_view()
             return
         if isinstance(intent, ChatHardcorePageRequested):
-            if not self.state.read_only or (intent.older and self.state.hardcore_older is None):
+            if not self.state.show_hardcore or (intent.older and self.state.hardcore_older is None):
                 return
             cursor = self.state.hardcore_older if intent.older else None
             if cursor != self.state.hardcore_cursor:
@@ -140,24 +152,18 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         if isinstance(intent, ChatHardcoreReplyContextRequested):
             self._open_hardcore_reply_context(intent.ref)
             return
+        if self.state.read_only or desktop_history_only():
+            return
         if isinstance(intent, ChatMicrophoneToggled):
-            if not self.state.composer_locked:
-                self._toggle_microphone()
+            self._toggle_microphone()
             return
         if isinstance(intent, ChatInputChanged):
-            if not self.state.read_only:
-                self._apply_input(intent.has_text, intent.staged_count)
+            self._apply_input(intent.has_text, intent.staged_count)
             return
         if isinstance(intent, ChatClearStagedRequested):
-            if not self.state.read_only:
-                # Leaving an attachment from the ordinary draft selected
-                # prohibits a text-only scoped send, so the existing clear
-                # action must stay usable in the visible Sandbox.
-                self._bus.emit(Events.Chat.CLEAR_STAGED_IMAGES)
-                self.update_state(staged_count=0, can_send=self._calculate_can_send(self.state.has_text, 0))
-                self.emit_effect(ChatStagedCleared())
-            return
-        if self.state.composer_locked:
+            self._bus.emit(Events.Chat.CLEAR_STAGED_IMAGES)
+            self.update_state(staged_count=0, can_send=self._calculate_can_send(self.state.has_text, 0))
+            self.emit_effect(ChatStagedCleared())
             return
         if isinstance(intent, ChatOpenHistoryRequested):
             self._open_history(intent.character_id)
@@ -171,44 +177,47 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         if isinstance(intent, ChatCaptureScreenRequested):
             self._capture_screen()
 
-    def _set_hardcore_view(self, selected: bool, active: bool, *, page: HardcoreTranscriptPage | None = None,
-                           roster=None, sandbox_selected=None, projection_id=None) -> None:
-        sandbox_selected = self.state.sandbox_selected if sandbox_selected is None else bool(sandbox_selected)
-        projection = self.state.hardcore_transcript if page is None else page.rows
-        cursor = self.state.hardcore_cursor if page is None else page.cursor
-        older = self.state.hardcore_older if page is None else page.older
-        choices = self.state.hardcore_roster if roster is None else roster
-        owner_id = self.state.hardcore_owner
-        projection_id = self.state.hardcore_projection_id if projection_id is None else projection_id
-        loading_older = self.state.hardcore_loading_older and page is None
-        read_only = selected or (active and not sandbox_selected)
-        if not read_only:
-            self._hardcore_revision = None
-            projection, choices, owner_id, cursor, older = (), (), "", None, None
-            projection_id, loading_older = "", False
-        if (selected, active, sandbox_selected, projection, choices, owner_id, cursor, older, projection_id, loading_older) == (
-            self.state.hardcore_selected, self.state.hardcore_active, self.state.sandbox_selected, self.state.hardcore_transcript,
-            self.state.hardcore_roster, self.state.hardcore_owner, self.state.hardcore_cursor, self.state.hardcore_older,
-            self.state.hardcore_projection_id, self.state.hardcore_loading_older,
-        ):
-            return
-        entering_read_only = (selected or active) and not self.state.composer_locked
-        if entering_read_only:
+    def _set_history_view(self, active: bool, selected: bool | None = None) -> None:
+        if (active or selected) and not self.state.read_only:
             self._capture_requested = False
             speech = services().get_optional(SpeechService)
             if speech is not None:
                 speech.release_radio_capture(self._capture_session)
-        mode_changed = (selected, active, sandbox_selected) != (
-            self.state.hardcore_selected, self.state.hardcore_active, self.state.sandbox_selected)
-        self.update_state(hardcore_selected=selected, hardcore_active=active, sandbox_selected=sandbox_selected,
-                          mode_revision=self.state.mode_revision + int(mode_changed),
-                          hardcore_transcript=projection, hardcore_roster=choices, hardcore_owner=owner_id,
-                          hardcore_cursor=cursor, hardcore_older=older, hardcore_projection_id=projection_id,
-                          hardcore_loading_older=loading_older)
+        self._hardcore_revision = None
+        characters = self.state.sandbox_history_characters
+        character = self.state.sandbox_history_character
+        if active and selected is False:
+            registry = services().get_optional(CharacterRegistry)
+            if registry is not None:
+                characters = tuple(str(cid) for cid in registry.all_ids())
+                if character not in characters:
+                    current = str(registry.current_id() or "")
+                    character = current if current in characters else next(iter(characters), "")
+        self.update_state(
+            hardcore_active=active,
+            hardcore_selected=selected,
+            sandbox_history_characters=characters,
+            sandbox_history_character=character,
+            mode_revision=self.state.mode_revision + 1,
+            hardcore_transcript=(), hardcore_roster=(), hardcore_owner="",
+            hardcore_cursor=None, hardcore_older=None, hardcore_projection_id="",
+            hardcore_loading_older=False,
+        )
 
     def _refresh_hardcore_view(self) -> None:
-        selected = self.state.hardcore_selected
-        sandbox_selected = self.state.sandbox_selected
+        active = desktop_history_only()
+        sessions = services().get_optional(UnitySessions)
+        selection = sessions.runtime.selection if sessions is not None else None
+        previous_selection = self.state.session_selection
+        if active != self.state.hardcore_active:
+            self._set_history_view(active)
+        elif previous_selection is not None and selection != previous_selection:
+            self._set_history_view(active, self.state.hardcore_selected)
+        if selection != previous_selection:
+            self.update_state(session_selection=selection)
+        if not self.state.show_hardcore:
+            return
+        transcript = not active
         mode_revision = self.state.mode_revision
         owner_id = self.state.hardcore_owner
         cursor = self.state.hardcore_cursor
@@ -221,61 +230,66 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             if sessions is None:
                 return False, None, HardcoreTranscriptPage(), ()
             return sessions.desktop_hardcore_view(
-                transcript=selected, known_revision=None if loading_older else revision,
+                transcript=transcript, known_revision=None if loading_older else revision,
                 actor_owner=owner_id, cursor=cursor,
             )
 
         def applied(result):
             active, new_revision, page, roster = result
-            if (mode_revision, selected, sandbox_selected, owner_id, cursor, navigation_revision, loading_older) != (
-                self.state.mode_revision, self.state.hardcore_selected, self.state.sandbox_selected,
+            if (mode_revision, owner_id, cursor, navigation_revision, loading_older) != (
+                self.state.mode_revision,
                 self.state.hardcore_owner, self.state.hardcore_cursor, self.state.hardcore_navigation_revision,
                 self.state.hardcore_loading_older,
             ):
                 return
-            read_only = selected or (active and not sandbox_selected)
-            if read_only and page is not None:
-                sessions = services().get_optional(UnitySessions)
-                if (sessions is not None
-                        and not sessions.desktop_hardcore_revision_current(new_revision, transcript=selected)):
-                    return
-            projection_id = None
-            if read_only and page is not None:
-                # A cursor can be invalidated by an entirely different run/epoch.
-                # Merge only exact slices read from the same authorized snapshot.
-                if (loading_older and page.cursor == cursor and revision and new_revision
-                        and revision[:3] == new_revision[:3]):
-                    rows = {row.sequence: row for row in self.state.hardcore_transcript}
-                    rows.update((row.sequence, row) for row in page.rows)
-                    page = HardcoreTranscriptPage(
-                        tuple(rows[key] for key in sorted(rows)[:2 * HARDCORE_CHAT_PAGE_SIZE]),
-                        page.cursor, page.older,
-                    )
-                self._hardcore_revision = new_revision
-                projection_id = new_revision[0] if new_revision else ""
-            self._set_hardcore_view(selected, active, page=page, roster=roster, projection_id=projection_id)
-            # If a run or actor epoch changed, the former exact owner ceased
-            # to exist. Do not retain or relabel its rows in the new view.
-            if read_only and owner_id and owner_id not in dict(roster):
+            if active != desktop_history_only():
+                return
+            sessions = services().get_optional(UnitySessions)
+            if sessions is not None and not sessions.desktop_hardcore_revision_current(
+                new_revision, transcript=transcript,
+            ):
+                return
+            if owner_id and owner_id not in dict(roster):
                 self._hardcore_revision = None
                 self.update_state(
-                    hardcore_owner="", hardcore_transcript=(), hardcore_projection_id="",
-                    hardcore_cursor=None, hardcore_older=None, hardcore_loading_older=False,
+                    hardcore_owner="", hardcore_transcript=(), hardcore_roster=roster,
+                    hardcore_projection_id="", hardcore_cursor=None, hardcore_older=None,
+                    hardcore_loading_older=False,
                     hardcore_navigation_revision=self.state.hardcore_navigation_revision + 1,
                 )
                 self._refresh_hardcore_view()
+                return
+            if page is None:
+                return
+            # Merge only exact slices read from the same authorized snapshot.
+            if (loading_older and page.cursor == cursor and revision and new_revision
+                    and revision[:3] == new_revision[:3]):
+                rows = {row.sequence: row for row in self.state.hardcore_transcript}
+                rows.update((row.sequence, row) for row in page.rows)
+                page = HardcoreTranscriptPage(
+                    tuple(rows[key] for key in sorted(rows)[:2 * HARDCORE_CHAT_PAGE_SIZE]),
+                    page.cursor, page.older,
+                )
+            self._hardcore_revision = new_revision
+            self.update_state(
+                hardcore_transcript=page.rows, hardcore_roster=roster,
+                hardcore_cursor=page.cursor, hardcore_older=page.older,
+                hardcore_projection_id=new_revision[0] if new_revision else "",
+                hardcore_loading_older=False,
+            )
 
         self.run_coalesced("desktop-hardcore-view", worker, applied)
 
     def _open_hardcore_reply_context(self, ref: HardcoreReplyRef) -> None:
-        selected, owner = self.state.hardcore_selected, self.state.hardcore_owner
+        owner = self.state.hardcore_owner
+        transcript = not self.state.hardcore_active
         mode_revision = self.state.mode_revision
         navigation_revision = self.state.hardcore_navigation_revision
 
         def still_visible():
-            return (self.state.read_only and self.state.mode_revision == mode_revision
+            return (self.state.show_hardcore and self.state.mode_revision == mode_revision
+                    and transcript != desktop_history_only()
                     and self.state.hardcore_navigation_revision == navigation_revision
-                    and self.state.hardcore_selected == selected
                     and self.state.hardcore_owner == owner
                     and any(row.reply == ref for row in self.state.hardcore_transcript))
 
@@ -285,7 +299,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         def worker():
             sessions = services().get_optional(UnitySessions)
             if sessions is not None:
-                return sessions.desktop_hardcore_reply_details(ref, transcript=selected, actor_owner=owner)
+                return sessions.desktop_hardcore_reply_details(ref, transcript=transcript, actor_owner=owner)
 
         def applied(data):
             if not still_visible():
@@ -295,7 +309,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
                 # the next transcript refresh has not removed the old bubble yet.
                 sessions = services().get_optional(UnitySessions)
                 if sessions is None or not sessions.desktop_hardcore_reply_owner_current(
-                    ref, transcript=selected, actor_owner=owner,
+                    ref, transcript=transcript, actor_owner=owner,
                 ):
                     return
             self.emit_effect(ChatHardcoreReplyContextLoaded(data, ref))
@@ -485,7 +499,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         )
 
     def _stage_images(self, images: tuple[bytes, ...]) -> None:
-        if self.state.composer_locked:
+        if self.state.read_only or desktop_history_only():
             return
         normalized = tuple(bytes(item) for item in images if item)
         if not normalized:
@@ -509,7 +523,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             return tuple(bytes(frame) for frame in frames if frame)
 
         def applied(images: tuple[bytes, ...]) -> None:
-            if self.state.mode_revision != mode_revision or self.state.composer_locked:
+            if self.state.mode_revision != mode_revision or self.state.read_only or desktop_history_only():
                 return
             if not images:
                 self.emit_effect(
@@ -563,7 +577,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             return
         speech = services().get_optional(SpeechService)
         capture = speech.capture_state() if speech is not None else ASRCaptureState()
-        if self._capture_requested:
+        if self._capture_requested and not desktop_history_only():
             if (capture.ready and capture.active and capture.permitted
                     and capture.mode == "radio" and capture.session_id == self._capture_session):
                 self._capture_generation += 1

@@ -14,7 +14,7 @@ from services.unity_sessions import UnitySessions
 from ui.dialogs.context_viewer_dialog import ContextViewerDialog
 from ui.widgets.chat_panel import ChatPanel
 from ui.widgets.chat_panel_presentation import (
-    ChatHardcorePerspectiveSelected, ChatModeSelected, ChatPanelActions, ChatPanelState,
+    ChatHardcorePerspectiveSelected, ChatHistorySelected, ChatPanelActions, ChatPanelState,
 )
 
 class ProjectedViewModel(QObject):
@@ -22,14 +22,14 @@ class ProjectedViewModel(QObject):
     state_changed = pyqtSignal(object)
     effect_emitted = pyqtSignal(object)
 
-    _set_hardcore_view = panel_vm.ChatPanelViewModel._set_hardcore_view
+    _set_history_view = panel_vm.ChatPanelViewModel._set_history_view
     _refresh_hardcore_view = panel_vm.ChatPanelViewModel._refresh_hardcore_view
     _open_hardcore_reply_context = panel_vm.ChatPanelViewModel._open_hardcore_reply_context
     dispatch = panel_vm.ChatPanelViewModel.dispatch
 
     def __init__(self):
         super().__init__()
-        self.state = ChatPanelState(hardcore_selected=True, hardcore_active=True)
+        self.state = ChatPanelState(hardcore_active=True)
         self._hardcore_revision = None
 
     def update_state(self, **kw):
@@ -87,6 +87,7 @@ def test_open_hardcore_modal_tracks_existing_exact_chat_projection(change, stays
             links=(CausalLink(CausalRelation.REACT_TO, cause.event_id),), key="reply-a",
         )
         registry = SimpleNamespace(get_optional=lambda cls: fixture.service if cls is UnitySessions else None)
+        monkeypatch.setattr(panel_vm, "desktop_history_only", fixture.service.active_requires_exact_actor_memory)
         with patch.object(panel_vm, "services", return_value=registry):
             vm = ProjectedViewModel()
             panel = ChatPanel(None, vm, ChatPanelActions(*(Mock() for _ in range(7))))
@@ -108,8 +109,8 @@ def test_open_hardcore_modal_tracks_existing_exact_chat_projection(change, stays
                     dialog = dialogs[0]
                     opened.append(dialog)
                     if change == "leave_read_only_projection":
-                        vm.dispatch(ChatModeSelected(False))
-                        assert not vm.state.read_only
+                        vm.dispatch(ChatHistorySelected(False))
+                        assert vm.state.read_only and vm.state.show_scoped_sandbox
                     elif change == "change_actor_perspective":
                         vm.dispatch(ChatHardcorePerspectiveSelected(b.owner_id))
                         assert vm.state.hardcore_owner == b.owner_id

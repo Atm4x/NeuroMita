@@ -5,7 +5,7 @@ from collections import Counter
 
 import qtawesome as qta
 
-from PyQt6.QtCore import QBuffer, QEvent, QIODevice, QPoint, QRectF, QSize, Qt, QTimer
+from PyQt6.QtCore import QBuffer, QEvent, QIODevice, QPoint, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QKeyEvent, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -32,13 +32,14 @@ from ui.widgets.chat_panel_presentation import (
     ChatCaptureScreenRequested,
     ChatClearStagedRequested,
     ChatHardcorePageRequested,
+    ChatHistorySelected,
+    ChatSandboxPerspectiveSelected,
     ChatHardcorePerspectiveSelected,
     ChatHardcoreReplyContextLoaded,
     ChatHardcoreReplyContextRequested,
     ChatImagesStaged,
     ChatInputChanged,
     ChatMicrophoneToggled,
-    ChatModeSelected,
     ChatRefreshHardcore,
     ChatOpenHistoryRequested,
     ChatPanelActions,
@@ -63,6 +64,8 @@ class ChatPanel(QWidget):
     represented by typed intents or the narrow shell actions supplied by the
     composition root; no state is exported by mutating the parent window.
     """
+
+    history_view_changed = pyqtSignal(bool)
 
     def __init__(
         self,
@@ -109,8 +112,16 @@ class ChatPanel(QWidget):
         return self._state.read_only
 
     @property
+    def show_hardcore(self) -> bool:
+        return self._state.show_hardcore
+
+    @property
+    def sandbox_history_character(self) -> str:
+        return self._state.sandbox_history_character
+
+    @property
     def history_guard(self) -> tuple:
-        return (id(self), self._state.mode_revision, self._state.hardcore_active and not self._state.read_only)
+        return (id(self), self._state.mode_revision, self._state.show_scoped_sandbox)
 
     @property
     def staged_images(self) -> list[bytes]:
@@ -135,22 +146,28 @@ class ChatPanel(QWidget):
             self._conversation_source_label.setText(source_label)
             self._conversation_source_label.setVisible(bool(source_label))
         read_only = state.read_only
+        show_hardcore = state.show_hardcore
+        reload_sandbox = not show_hardcore and old.mode_revision != state.mode_revision
+        if reload_sandbox:
+            self.chat_window.clear_messages()
         if self._conversation_title_label is not None:
-            self._sandbox_mode.setChecked(not read_only)
-            self._sandbox_mode.setEnabled(True)
-            self._hardcore_mode.setChecked(read_only)
-            self._history_button.setVisible(not state.composer_locked)
-            self._clear_button.setVisible(not state.composer_locked)
+            self._sandbox_mode.setChecked(not show_hardcore)
+            self._hardcore_mode.setChecked(show_hardcore)
+            self._history_button.setVisible(not state.read_only)
+            self._clear_button.setVisible(not state.read_only)
             self._composer.setVisible(not read_only)
-            self.chat_window.setVisible(not read_only)
-            self._hardcore_chat.setVisible(read_only)
-            self._hardcore_perspective.setVisible(read_only and bool(state.hardcore_roster))
+            self.chat_window.setVisible(not show_hardcore)
+            self._hardcore_chat.setVisible(show_hardcore)
+            self._hardcore_perspective.setVisible(
+                bool(state.hardcore_roster) if show_hardcore else
+                state.show_scoped_sandbox and bool(state.sandbox_history_characters)
+            )
             self._read_only_notice.setVisible(read_only)
             self._hardcore_chat.set_jump_to_latest(
-                self._show_latest_hardcore if read_only and state.hardcore_cursor is not None else None
+                self._show_latest_hardcore if show_hardcore and state.hardcore_cursor is not None else None
             )
-            if read_only:
-                self._conversation_title_label.setText(_("Диалог в хардкоре", "Hardcore conversation"))
+            if show_hardcore:
+                self._conversation_title_label.setText(_("История", "History"))
                 self._conversation_source_label.hide()
                 self._render_hardcore_perspectives(state)
                 self._render_hardcore_messages(state)
@@ -161,21 +178,25 @@ class ChatPanel(QWidget):
                 self._shown_hardcore_rows = ()
                 self._hardcore_scroll_scope = None
                 self._last_older_request = None
-        sandbox_history = state.hardcore_active and not state.read_only
+            if state.show_scoped_sandbox:
+                self._conversation_title_label.setText(_("История", "History"))
+                self._conversation_source_label.hide()
+                self._render_sandbox_perspectives(state)
         self.composer_warning_label.setText(
             state.warning
         )
         self.composer_bar.setVisible(not state.blocked and not state.read_only)
         self.composer_warning.setVisible(state.blocked)
-        cancel_mode = state.active_generation_count > 0 and not sandbox_history
+        cancel_mode = state.active_generation_count > 0 and not read_only
         self._set_send_button_mode(cancel_mode)
         self.send_button.setEnabled(not state.read_only and (cancel_mode or state.can_submit))
         self.user_entry.setReadOnly(state.read_only)
-        self.attach_button.setEnabled(not state.composer_locked)
-        self.send_screen_button.setEnabled(not state.composer_locked)
+        self.attach_button.setEnabled(not state.read_only)
+        self.send_screen_button.setEnabled(not state.read_only)
         self._render_microphone(state)
-        if (not state.read_only and self._actions.enter_sandbox_view is not None
-                and (old.read_only or old.hardcore_active != state.hardcore_active)):
+        if old.mode_revision != state.mode_revision:
+            self.history_view_changed.emit(read_only)
+        if reload_sandbox and self._actions.enter_sandbox_view is not None:
             self._actions.enter_sandbox_view()
 
     def _retranslate_hardcore(self) -> None:
@@ -185,7 +206,8 @@ class ChatPanel(QWidget):
     def _render_hardcore_perspectives(self, state: ChatPanelState) -> None:
         selector = self._hardcore_perspective
         roster = state.hardcore_roster
-        if roster != self._shown_hardcore_roster:
+        key = ("hardcore", roster)
+        if key != self._shown_hardcore_roster:
             counts = Counter(template for _, template in roster)
             display_number: Counter[str] = Counter()
             items = [("Все Миты", "All Mitas", "")]
@@ -194,21 +216,33 @@ class ChatPanel(QWidget):
                 label = f"{template} · {display_number[template]}" if counts[template] > 1 else template
                 items.append((label, label, owner_id))
             selector.set_items(items, current=state.hardcore_owner)
-            self._shown_hardcore_roster = roster
+            self._shown_hardcore_roster = key
         else:
             selector.set_current_value(state.hardcore_owner)
 
+    def _render_sandbox_perspectives(self, state: ChatPanelState) -> None:
+        selector = self._hardcore_perspective
+        characters = state.sandbox_history_characters
+        key = ("sandbox", characters)
+        if key != self._shown_hardcore_roster:
+            self._shown_hardcore_roster = key
+            selector.set_items([(cid, cid, cid) for cid in characters], current=state.sandbox_history_character)
+        else:
+            selector.set_current_value(state.sandbox_history_character)
+
     def _select_hardcore_perspective(self, _index: int) -> None:
-        self._view_model.dispatch(ChatHardcorePerspectiveSelected(
-            str(self._hardcore_perspective.current_value() or "")
-        ))
+        value = str(self._hardcore_perspective.current_value() or "")
+        if self._state.show_hardcore:
+            self._view_model.dispatch(ChatHardcorePerspectiveSelected(value))
+        elif self._state.show_scoped_sandbox:
+            self._view_model.dispatch(ChatSandboxPerspectiveSelected(value))
 
     def _show_latest_hardcore(self) -> None:
         self._view_model.dispatch(ChatHardcorePageRequested(older=False))
 
     def _request_older_at_top(self, position: int) -> bool:
         state = self._state
-        if (not state.read_only or not state.hardcore_transcript or state.hardcore_loading_older
+        if (not state.show_hardcore or not state.hardcore_transcript or state.hardcore_loading_older
                 or state.hardcore_older is None or position > 36):
             return False
         key = (state.mode_revision, state.hardcore_navigation_revision, state.hardcore_older)
@@ -309,7 +343,7 @@ class ChatPanel(QWidget):
         self._hardcore_scroll_timer.start(0)
 
     def _restore_hardcore_scroll(self) -> None:
-        if not self.read_only:
+        if not self.show_hardcore:
             return
         scope, follow_end, old_position, anchor = self._hardcore_scroll_restore
         if scope != self._hardcore_scroll_scope:
@@ -325,7 +359,7 @@ class ChatPanel(QWidget):
         listening = capture.active and capture.permitted
         self.microphone_button.setVisible(capture.enabled)
         self.microphone_button.setEnabled(
-            not state.composer_locked and capture.ready and (not capture.active or state.capture_owned)
+            not state.read_only and capture.ready and (not capture.active or state.capture_owned)
         )
         phase = "error" if capture.error else capture.phase
         if capture.error:
@@ -364,6 +398,8 @@ class ChatPanel(QWidget):
             self.composer_bar.style().polish(self.composer_bar)
 
     def _on_microphone_clicked(self) -> None:
+        if self.read_only:
+            return
         if self._state.capture.mode != "radio":
             self._actions.open_settings("microphone")
         else:
@@ -401,7 +437,7 @@ class ChatPanel(QWidget):
     def _on_send_button_clicked(self) -> None:
         if self._state.read_only:
             return
-        if self._state.active_generation_count > 0 and not self._state.hardcore_active:
+        if self._state.active_generation_count > 0:
             self._actions.cancel_active_generations()
             return
         self._send_if_available()
@@ -414,7 +450,7 @@ class ChatPanel(QWidget):
         # The existing transcript projection carries the exact active actor epochs.
         # Do not invalidate an inspector for pagination or another actor's reset.
         state = self._state
-        return (state.read_only and state.mode_revision == revision and state.hardcore_owner == owner
+        return (state.show_hardcore and state.mode_revision == revision and state.hardcore_owner == owner
                 and state.hardcore_projection_id == ref.branch_id
                 and any(owner_id == ref.owner_id for owner_id, _ in state.hardcore_roster))
 
@@ -528,7 +564,7 @@ class ChatPanel(QWidget):
                 key == Qt.Key.Key_Insert
                 and modifiers & Qt.KeyboardModifier.ShiftModifier
             )
-            if not self._state.composer_locked and paste_shortcut and self._stage_clipboard_image():
+            if not self._state.read_only and paste_shortcut and self._stage_clipboard_image():
                 return True
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not (
                 modifiers & Qt.KeyboardModifier.ShiftModifier
@@ -558,6 +594,8 @@ class ChatPanel(QWidget):
         )
 
     def _attach_images(self) -> None:
+        if self.read_only:
+            return
         paths, _selected_filter = QFileDialog.getOpenFileNames(
             self,
             _("Выберите изображения", "Select Images"),
@@ -584,7 +622,7 @@ class ChatPanel(QWidget):
         return True
 
     def _remove_staged_image(self, index: int) -> None:
-        if not 0 <= index < len(self._staged_images):
+        if self.read_only or not 0 <= index < len(self._staged_images):
             return
         self._staged_images.pop(index)
         self.image_preview_bar.remove_at(index)
@@ -625,6 +663,7 @@ class ChatPanel(QWidget):
         self._conversation_source_label = source_label
         mode_switch = QFrame()
         mode_switch.setObjectName("ChatHistoryModeSwitch")
+        tr_set(mode_switch, "Источник истории", "History source", "setToolTip")
         modes = QHBoxLayout(mode_switch)
         modes.setContentsMargins(2, 2, 2, 2)
         modes.setSpacing(2)
@@ -635,7 +674,7 @@ class ChatPanel(QWidget):
             button.setCheckable(True)
             button.setAutoExclusive(True)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(lambda _, mode=hardcore: self._view_model.dispatch(ChatModeSelected(mode)))
+            button.clicked.connect(lambda _, mode=hardcore: self._view_model.dispatch(ChatHistorySelected(mode)))
             modes.addWidget(button)
             if hardcore:
                 self._hardcore_mode = button
@@ -689,7 +728,7 @@ class ChatPanel(QWidget):
             self._actions.clear_chat()
 
     def _refresh_history(self) -> None:
-        if self.read_only:
+        if self.show_hardcore:
             self._view_model.dispatch(ChatRefreshHardcore())
         else:
             self._actions.reload_history()
@@ -871,8 +910,7 @@ class ChatPanel(QWidget):
         self._hardcore_chat.verticalScrollBar().actionTriggered.connect(self._hardcore_scroll_action)
         self._hardcore_chat.verticalScrollBar().rangeChanged.connect(self._hardcore_layout_changed)
         layout.addWidget(self._hardcore_chat, 1)
-        self._read_only_notice = tr_set(QLabel(), "Только просмотр. Писать можно в игре.",
-                                        "Read only. Send messages in the game.", "setText")
+        self._read_only_notice = tr_set(QLabel(), "Только чтение.", "Read-only.")
         self._read_only_notice.setObjectName("ChatStripSourceBadge")
         layout.addWidget(self._read_only_notice)
         self._composer = self._build_composer()

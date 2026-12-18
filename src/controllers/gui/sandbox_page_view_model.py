@@ -10,6 +10,7 @@ from controllers.gui.sandbox_page_controller import SandboxPageController
 from core.events import Events, get_event_bus
 from main_logger import logger
 from services.contracts import SettingsService
+from services.desktop_access import desktop_history_only
 from core.services import use
 from ui.pages.sandbox_presentation import (
     SandboxActivated,
@@ -101,6 +102,8 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
         if isinstance(intent, SandboxRefreshRequested):
             self._refresh_section(intent.section)
             return
+        if self.history_only():
+            return
         if isinstance(intent, SandboxModelSelected):
             self._select_model(intent.preset_id)
             return
@@ -127,6 +130,10 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
         if isinstance(intent, SandboxRefreshVoicePanelsRequested):
             self._controller.refresh_voice_panels()
             self.refresh_status()
+
+    @staticmethod
+    def history_only() -> bool:
+        return desktop_history_only()
 
     def game_link_connected(self) -> bool:
         """Живое состояние TCP-связи с модом — для начального заполнения строки

@@ -227,28 +227,41 @@ def test_original_history_controller_serves_only_proved_sandbox_rows(sessions, m
     assert model_obj.event_bus.emit.call_args.args[1]["messages"][0]["content"] == "ordinary message"
 
 
-def test_mode_switch_projection_accepts_only_current_sandbox_listener():
+def test_hardcore_blocks_submission_and_stale_sandbox_history(monkeypatch, sessions):
     from ui.windows.app_window_base import AppWindowBase
     from ui.widgets.chat_panel_presentation import ChatPanelState
 
-    normal = ChatPanelState(backend_ready=True, can_send=True)
-    assert normal.can_submit
+    assert ChatPanelState(backend_ready=True, can_send=True).can_submit
     active = ChatPanelState(hardcore_active=True, backend_ready=True, can_send=True)
-    assert active.read_only
-    sandbox = ChatPanelState(hardcore_active=True, sandbox_selected=True, backend_ready=True, can_send=True)
-    assert not sandbox.read_only and sandbox.can_submit and sandbox.composer_locked
-    strict = ChatPanelState(hardcore_active=False, hardcore_selected=True, backend_ready=True, can_send=True)
-    assert strict.read_only and not strict.can_submit
+    assert active.read_only and not active.can_submit
 
+    scoped = ChatPanelState(hardcore_active=True, hardcore_selected=False, can_send=True)
+    assert scoped.show_scoped_sandbox and scoped.read_only and not scoped.can_submit
     approve = AppWindowBase._history_payload_allowed
-    view = SimpleNamespace(chat_history_only=True, chat_history_guard=(123, 2, False))
-    assert not approve(view, {"history_guard": (123, 2, False)})
-    view.chat_history_only = False
-    view.chat_history_guard = (123, 3, True)
-    assert not approve(view, {"history_guard": (123, 1, True), "sandbox_scoped": True})
+    view = SimpleNamespace(chat_history_only=True, chat_history_guard=(123, 2, False),
+                           chat_scoped_sandbox_visible=False)
     assert not approve(view, {"history_guard": view.chat_history_guard})
-    assert approve(view, {"history_guard": view.chat_history_guard, "sandbox_scoped": True})
+    view.chat_history_only = False
+    view.chat_history_guard = (123, 3)
+    assert not approve(view, {"history_guard": (123, 1)})
+    assert not approve(view, {"history_guard": view.chat_history_guard, "sandbox_scoped": True})
+    assert approve(view, {"history_guard": view.chat_history_guard})
 
+    from services import desktop_access
+
+    regular = sessions.runtime.timeline
+    transition(sessions, hardcore(sessions))
+    monkeypatch.setattr(desktop_access, "services", lambda: SimpleNamespace(get_optional=lambda _: sessions))
+    view.chat_history_only = True
+    view.chat_scoped_sandbox_visible = True
+    view._shell_actions = SimpleNamespace(sandbox_scope_current=desktop_access.desktop_sandbox_scope_current)
+    view.chat_history_guard = (123, 4, True)
+    scoped_payload = {"history_guard": view.chat_history_guard, "sandbox_scoped": True,
+                      "desktop_sandbox_scope": sessions.desktop_sandbox_scope("Kind")}
+    assert approve(view, scoped_payload)
+    assert not approve(view, {"history_guard": view.chat_history_guard})
+    transition(sessions, regular)
+    assert not approve(view, scoped_payload)
 
 def test_alternate_desktop_edit_callbacks_do_not_touch_active_hardcore(monkeypatch, sessions):
     from unittest.mock import Mock
@@ -288,33 +301,38 @@ def test_legacy_send_prepared_before_roundtrip_cannot_emit(monkeypatch):
     fake._finish_send_message.assert_called_once()
 
 
-def test_shell_sends_through_original_event_for_verified_sandbox_only(monkeypatch, sessions):
+def test_shell_blocks_mutations_even_before_qt_observes_hardcore(monkeypatch, sessions):
     from unittest.mock import Mock
-    from controllers.gui import app_shell_controller as shell
-    from core.events import Events
+    from controllers.gui.app_shell_controller import AppShellController
+    from services import desktop_access
 
     publish(sessions.runtime, "Sandbox marker")
     transition(sessions, hardcore(sessions))
-    view = SimpleNamespace(chat_history_guard=(123, 1, False), chat_history_only=True,
-                           user_input_text=lambda: "my message", staged_images_snapshot=lambda: [],
-                           show_send_error=Mock(), start_desktop_sandbox_send=Mock(return_value=True))
-    fake = SimpleNamespace(_view=view, backend_ready=True, _chat_history_only=lambda: True,
-                           current_character_id=lambda: "Kind", _event_bus=Mock(),
-                           _STAGE_COMMAND_RE=shell.AppShellController._STAGE_COMMAND_RE)
-    monkeypatch.setattr(shell, "use", lambda _: SimpleNamespace(get=lambda _, default=None: default))
-    monkeypatch.setattr(shell, "services", lambda: SimpleNamespace(get_optional=lambda _: sessions))
-    assert not shell.AppShellController.send_message(fake)
-    fake._event_bus.emit.assert_not_called()
-    view.chat_history_guard = (123, 2, True)
-    view.chat_history_only = False
-    assert not shell.AppShellController.send_message(fake, image_data=[b"not a text message"])
-    assert shell.AppShellController.send_message(fake)
-    event, data = fake._event_bus.emit.call_args.args
-    assert event == Events.Chat.SEND_MESSAGE and data["user_input"] == "my message"
-    assert content(sessions, data["desktop_sandbox_scope"]) == "Sandbox marker"
-    assert data["desktop_chat_guard"] == view.chat_history_guard
-    assert "task_uid" not in data and "image_data" not in data
+    monkeypatch.setattr(desktop_access, "services", lambda: SimpleNamespace(get_optional=lambda _: sessions))
+    shell = AppShellController.__new__(AppShellController)
+    shell._view = SimpleNamespace(chat_history_only=False, chat_history_guard=(123, 2, True))
+    shell._closed = False
+    shell._main_controller = object()
+    shell._event_bus = Mock()
 
+    assert not shell.send_message()
+    shell.clear_chat()
+    shell.cancel_active_generations()
+    shell.insert_debug_message(text="debug", character_id="Kind", as_user=False)
+    shell.save_snapshot("Kind")
+    shell.load_snapshot(file_path="snapshot.json", character_id="Kind")
+    shell._event_bus.emit.assert_not_called()
+    from controllers.chat_controller import ChatController
+    from core.events import Event, Events
+
+    handler = SimpleNamespace(_ambient_hardcore_blocks_desktop_edit=lambda: True, _submit_request=Mock())
+    ChatController._on_send_message(handler, Event(Events.Chat.SEND_MESSAGE, {
+        "character_id": "Kind", "player_message_source": "application", "user_input": "read-only",
+        "desktop_sandbox_scope": sessions.desktop_sandbox_scope("Kind"),
+        "desktop_chat_guard": (123, 2, True),
+    }))
+    handler._submit_request.assert_not_called()
+    assert content(sessions, sessions.desktop_sandbox_scope("Kind")) == "Sandbox marker"
 
 def test_legacy_generation_queue_rejection_finishes_only_the_scoped_route(monkeypatch, sessions):
     from concurrent.futures import Future
@@ -348,52 +366,37 @@ def test_legacy_generation_queue_rejection_finishes_only_the_scoped_route(monkey
     assert payload["desktop_chat_guard"] == ui_guard and payload["desktop_error"]
 
 
-def test_late_scoped_result_cannot_clear_a_different_or_retyped_draft():
+def test_late_scoped_result_cannot_change_the_current_desktop_view():
     from unittest.mock import Mock
     from ui.windows.app_window_base import AppWindowBase
 
-    guard = (123, 5, True)
-    view = SimpleNamespace(
-        _desktop_sandbox_pending=(guard,"req1",3), _user_entry_revision=5,
-        user_entry=SimpleNamespace(toPlainText=lambda: "same text", clear=Mock()),
-        chat_history_only=False, chat_history_guard=guard,
-        _shell_actions=SimpleNamespace(current_character_id=lambda:"Kind"),
-        load_chat_history=Mock(), show_send_error=Mock(),
-    )
+    view = SimpleNamespace(load_chat_history=Mock(), _ambient_chat_events_allowed=Mock())
     AppWindowBase._on_history_messages_committed(view, {
-        "desktop_chat_guard": guard, "desktop_request_id": "req1", "desktop_input": "same text",
-        "character_id": "Kind",
+        "desktop_chat_guard": (123, 5, True), "desktop_request_id": "req1",
+        "desktop_input": "same text", "character_id": "Kind",
     })
-    view.user_entry.clear.assert_not_called()
-    view.load_chat_history.assert_called_once()
+    view._ambient_chat_events_allowed.assert_not_called()
+    view.load_chat_history.assert_not_called()
 
-    view._desktop_sandbox_pending = (guard, "req2", 5)
-    view.chat_history_guard = (123, 7, True)
-    AppWindowBase._on_history_messages_committed(view, {
-        "desktop_chat_guard": guard, "desktop_request_id": "req2", "desktop_input": "same text",
-        "character_id": "Kind",
-    })
-    view.user_entry.clear.assert_not_called()
-    view.load_chat_history.assert_called_once()
-
-
-def test_hardcore_transcript_callback_is_rejected_after_view_roundtrip():
+def test_hardcore_transcript_callback_is_rejected_after_view_roundtrip(monkeypatch):
     from dataclasses import replace
     from unittest.mock import Mock
-    from controllers.gui.chat_panel_view_model import ChatPanelViewModel
+    from controllers.gui import chat_panel_view_model as panel_vm
+    monkeypatch.setattr(panel_vm, "desktop_history_only", lambda: True)
     from domain.hardcore_chat import HardcoreTranscriptPage
     from ui.widgets.chat_panel_presentation import ChatPanelState
 
     pending = []
     model = SimpleNamespace(
-        state=ChatPanelState(hardcore_selected=True, hardcore_active=True, mode_revision=4),
-        _hardcore_revision=None, _set_hardcore_view=Mock(),
+        state=ChatPanelState(hardcore_active=True, mode_revision=4),
+        _hardcore_revision=None, _set_history_view=Mock(), update_state=Mock(),
         run_coalesced=lambda _, worker, apply: pending.append(apply),
     )
-    ChatPanelViewModel._refresh_hardcore_view(model)
+    panel_vm.ChatPanelViewModel._refresh_hardcore_view(model)
     model.state = replace(model.state, mode_revision=6)
     pending[0]((True, ("old-world",), HardcoreTranscriptPage(), ()))
-    model._set_hardcore_view.assert_not_called()
+    model._set_history_view.assert_not_called()
+    model.update_state.assert_not_called()
 
 
 def test_hardcore_projection_revision_rejects_stale_branch_head(sessions):
@@ -405,20 +408,27 @@ def test_hardcore_projection_revision_rejects_stale_branch_head(sessions):
     assert not sessions.desktop_hardcore_revision_current(revision, transcript=True)
 
 
-def test_offscreen_stock_editor_clicks_preserve_widget_and_switch_only_the_session(monkeypatch, sessions, qt_app):
+def test_offscreen_chat_restores_the_original_editor_after_leaving_hardcore(monkeypatch, sessions, qt_app):
     from unittest.mock import Mock
 
     from controllers.gui import chat_panel_view_model as panel_vm
+    from services import desktop_access
+    from services.contracts import CharacterRegistry
     from ui.widgets.chat_panel import ChatPanel
     from ui.widgets.chat_panel_presentation import ChatPanelActions
 
+    regular = sessions.runtime.timeline
     publish(sessions.runtime, "original Sandbox")
-    transition(sessions, hardcore(sessions))
+    run = hardcore(sessions)
     settings = Mock()
     settings.get.side_effect = lambda _, default=None: default
-    services = SimpleNamespace(get_optional=lambda cls: sessions if cls is UnitySessions else None)
+    characters = SimpleNamespace(all_ids=lambda: ["Kind", "Crazy"], current_id=lambda: "Kind")
+    binding = SimpleNamespace(get_optional=lambda cls: {
+        UnitySessions: sessions, CharacterRegistry: characters,
+    }.get(cls))
     monkeypatch.setattr(panel_vm, "use", lambda *_: settings)
-    monkeypatch.setattr(panel_vm, "services", lambda: services)
+    monkeypatch.setattr(panel_vm, "services", lambda: binding)
+    monkeypatch.setattr(desktop_access, "services", lambda: binding)
     model = panel_vm.ChatPanelViewModel(host=None, backend_ready=lambda: True)
     model.run_coalesced = lambda _, worker, apply: apply(worker())
     model.update_state(character_id="Kind", backend_ready=True)
@@ -427,75 +437,155 @@ def test_offscreen_stock_editor_clicks_preserve_widget_and_switch_only_the_sessi
     try:
         panel.show()
         qt_app.processEvents()
-        model._refresh_hardcore_view()
-        assert panel.read_only
-        assert panel._hardcore_chat.isVisible()
-        assert panel._sandbox_mode.isEnabled()
         ordinary_entry = panel.user_entry
         ordinary_chat = panel.chat_window
-        panel._staged_images.append(b"previous ordinary draft attachment")
+        panel.user_entry.setPlainText("existing draft")
+        panel._staged_images.append(b"existing draft attachment")
+        transition(sessions, run)
+        model._refresh_hardcore_view()
+        assert panel.read_only and panel._hardcore_chat.isVisible()
+        assert panel._sandbox_mode.isVisible() and panel._hardcore_mode.isChecked()
+        assert panel._composer.isHidden() and panel.chat_window.isHidden()
         panel.clear_staged_images()
+        panel._on_send_button_clicked()
         assert panel.staged_images_snapshot()
+        calls.send_message.assert_not_called()
+
         panel._sandbox_mode.click()
-        assert panel.chat_window is ordinary_chat and panel.user_entry is ordinary_entry
-        assert panel.chat_window.isVisible()
-        assert not panel.user_entry.isReadOnly()
+        assert panel.chat_window.isVisible() and panel._hardcore_chat.isHidden()
+        assert panel.read_only and panel._composer.isHidden() and panel._clear_button.isHidden()
+        assert panel._hardcore_perspective.isVisible()
+        panel._hardcore_perspective.setCurrentIndex(1)
+        assert model.state.sandbox_history_character == "Crazy"
+        assert characters.current_id() == "Kind"
+        panel._on_send_button_clicked()
+        panel._clear_sandbox_chat()
+        assert sessions.runtime.selection.branch_id == run.branch_id
+        calls.send_message.assert_not_called()
+        calls.clear_chat.assert_not_called()
+        assert calls.enter_sandbox_view.call_count == 2
+
+        panel._hardcore_mode.click()
+        assert panel._hardcore_chat.isVisible() and panel.read_only
+        assert sessions.runtime.selection.branch_id == run.branch_id
+        transition(sessions, regular)
+        model._refresh_hardcore_view()
+        assert panel.chat_window is ordinary_chat and panel.chat_window.isVisible()
+        assert panel.user_entry is ordinary_entry and not panel.user_entry.isReadOnly()
+        assert panel.user_entry.toPlainText() == "existing draft"
         panel.clear_staged_images()
         assert not panel.staged_images_snapshot()
-        panel.user_entry.setPlainText("typed in the original Qt editor")
         panel.send_button.click()
         calls.send_message.assert_called_once()
-        panel._hardcore_mode.click()
-        assert panel.read_only and panel._hardcore_chat.isVisible()
-        panel.send_button.click()
-        calls.send_message.assert_called_once()
-        panel._sandbox_mode.click()
-        assert panel.user_entry is ordinary_entry and panel.chat_window.isVisible()
-        calls.enter_sandbox_view.assert_called()
+        assert calls.enter_sandbox_view.call_count == 3
     finally:
         model.close()
         panel.close()
 
+def test_hardcore_workspace_keeps_history_and_diagnostics_with_read_only_handlers(monkeypatch, sessions, qt_app):
+    from dataclasses import replace
+    from unittest.mock import Mock
 
-def test_scoped_edit_and_delete_use_the_card_owner_and_never_ambient_hardcore(monkeypatch, sessions):
-    from controllers.gui import app_shell_controller as shell
+    from PyQt6.QtCore import QObject, pyqtSignal
+    from PyQt6.QtWidgets import QPushButton
 
-    runtime = sessions.runtime
-    regular = runtime.timeline.branch
-    conversation = ConversationTimeline(runtime)
-    publish(runtime, "ordinary message")
-    conversation.record_message({"message_id":"later","content":"ordinary assistant"}, ("Kind",),
-                                actor_id="Kind")
-    hc = hardcore(sessions)
-    transition(sessions, hc)
-    publish(runtime, "Hardcore message with the same id")
-    scope = sessions.desktop_sandbox_scope("Kind")
-    registry = SimpleNamespace(get_optional=lambda cls: {UnitySessions: sessions,
-                               ConversationTimeline: conversation}.get(cls))
-    monkeypatch.setattr(shell, "services", lambda: registry)
-    guard = (123, 10, True)
-    view = SimpleNamespace(chat_history_guard=guard, chat_history_only=False)
-    fake = SimpleNamespace(_view=view, current_character_id=lambda:"Kind")
-    update = shell.AppShellController.update_desktop_sandbox_message
-    assert update(fake, scope, (123, 9, True), "same-id", edit=True) == (False, "")
-    view.chat_history_only = True
-    assert update(fake, scope, guard, "same-id", edit=True) == (False, "")
-    view.chat_history_only = False
-    assert update(fake, scope, guard, "later", edit=True) == (False, "")
-    assert update(fake, scope, guard, "missing", edit=False) == (False, "")
-    assert update(fake, scope, guard, "same-id", edit=True) == (True, "ordinary message")
-    assert runtime.history_queries.count(regular.branch_id, "Kind") == 0
-    assert runtime.history_queries.count(hc.branch_id, "Kind") == 1
-    assert conversation.messages("Kind")[0]["content"] == "Hardcore message with the same id"
-    with conversation.use_runtime(sessions.desktop_sandbox_runtime(scope)):
-        conversation.record_message({"message_id":"new-send","content":"new Sandbox"}, ("Kind",),
-                                    actor_id="Player", player=True)
-    assert update(fake, scope, guard, "new-send", edit=False) == (True, "")
-    assert runtime.history_queries.count(regular.branch_id, "Kind") == 0
-    assert runtime.history_queries.count(hc.branch_id, "Kind") == 1
-    with sessions.desktop_sandbox_access(scope) as timeline:
-        timeline.publish(EventKind.CONTEXT_RESET, observers=("Kind",), key="retire-old-card")
-    assert update(fake, scope, guard, "new-send", edit=False) == (False, "")
+    from controllers.gui.sandbox_page_view_model import SandboxPageViewModel
+    from domain.hardcore_chat import HardcoreTranscriptRow
+    from services import desktop_access
+    from ui.pages.sandbox_page import SandboxPage
+    from ui.pages.sandbox_presentation import (
+        SandboxCharacterSelected, SandboxClearHistoryRequested, SandboxModelSelected,
+        SandboxOpenHistoryRequested, SandboxPromptSelected, SandboxSettingChanged, SandboxState,
+    )
+    from ui.widgets.character_state_presentation import CharacterStatePanelState
+    from ui.widgets.chat_panel_presentation import ChatPanelActions, ChatPanelState
+
+    class ViewModel(QObject):
+        state_changed = pyqtSignal(object)
+        effect_emitted = pyqtSignal(object)
+
+        def __init__(self, state):
+            super().__init__()
+            self.state = state
+            self.dispatch = Mock()
+            self.close = Mock()
+            self.game_link_connected = lambda: True
+            self.history_only = desktop_access.desktop_history_only
+
+    monkeypatch.setattr(desktop_access, "services", lambda: SimpleNamespace(get_optional=lambda _: sessions))
+    regular = sessions.runtime.timeline
+    run = hardcore(sessions)
+    sandbox_vm = ViewModel(SandboxState(character_items=("Kind",), current_character_id="Kind"))
+    chat_vm = ViewModel(ChatPanelState())
+    page_actions = Mock()
+    page = SandboxPage(
+        None, sandbox_vm, character_state_view_model=ViewModel(CharacterStatePanelState()),
+        chat_panel_view_model=chat_vm, chat_panel_actions=ChatPanelActions(*(Mock() for _ in range(7))),
+        page_actions=page_actions,
+    )
+    backend_actions = Mock()
+    backend_vm = SimpleNamespace(_controller=backend_actions, state=sandbox_vm.state,
+                                 history_only=desktop_access.desktop_history_only)
+    try:
+        page.show()
+        qt_app.processEvents()
+        assert page.chat_character_combobox.isVisible()
+        page._set_inspector_tab("state")
+
+        transition(sessions, run)
+        # Direct commands may arrive before the first Hardcore UI update.
+        for intent in (
+            SandboxCharacterSelected("Crazy"), SandboxClearHistoryRequested("Kind"),
+            SandboxModelSelected(1), SandboxOpenHistoryRequested("Kind"),
+            SandboxPromptSelected("other"), SandboxSettingChanged("RAG_ENABLED", False),
+        ):
+            SandboxPageViewModel.dispatch(backend_vm, intent)
+        assert not backend_actions.mock_calls
+
+        chat_vm.state = replace(
+            chat_vm.state, hardcore_active=True, mode_revision=1,
+            hardcore_roster=(("actor-a", "Kind"),),
+            hardcore_transcript=(HardcoreTranscriptRow(1, "12:00", "Player", "Hello from Unity"),
+                                 HardcoreTranscriptRow(2, "12:01", "Kind", "I heard you.")),
+        )
+        chat_vm.state_changed.emit(chat_vm.state)
+        assert page._chat_panel._hardcore_perspective.isVisible()
+        assert not page.chat_character_combobox.isVisible()
+        assert not page._inspector_tab_buttons["state"].isVisible()
+        assert page._inspector_tab_buttons["session"].isChecked()
+        assert page._game_status_row.isVisible() and page._game_status_row._switch.isHidden()
+
+        chat_vm.state = replace(
+            chat_vm.state, hardcore_selected=False, mode_revision=2,
+            sandbox_history_character="Kind", sandbox_history_characters=("Kind", "Crazy"),
+        )
+        chat_vm.state_changed.emit(chat_vm.state)
+        assert page._chat_panel.chat_window.isVisible()
+        assert page._chat_panel._composer.isHidden()
+        assert page._chat_panel._hardcore_perspective.isVisible()
+        assert not page.chat_character_combobox.isVisible()
+        assert page._game_status_row._switch.isHidden()
+
+        sandbox_vm.dispatch.reset_mock()
+        page._on_reset_character()
+        page._on_game_mute_toggle(False)
+        sandbox_vm.dispatch.assert_not_called()
+        page.show_debug_tab()
+        logs = next(button for button in page.findChildren(QPushButton)
+                    if button.text() in ("Open logs page", "Открыть страницу логов"))
+        assert logs.isVisible()
+        logs.click()
+        page_actions.switch_page.assert_called_once_with("logs")
+
+        transition(sessions, regular)
+        chat_vm.state = replace(chat_vm.state, hardcore_active=False, hardcore_selected=None, mode_revision=3)
+        chat_vm.state_changed.emit(chat_vm.state)
+        page._set_inspector_tab("session")
+        assert page.chat_character_combobox.isVisible()
+        assert page._game_status_row._switch.isVisible()
+        assert page._inspector_tab_buttons["state"].isVisible()
+    finally:
+        page.close()
 
 
 def test_qt_menu_adds_only_scoped_edits_to_sandbox_message_card(qt_app):
@@ -517,13 +607,47 @@ def test_qt_menu_adds_only_scoped_edits_to_sandbox_message_card(qt_app):
     assert qt_app is not None
 
 
+def test_scoped_sandbox_context_is_exact_and_guarded(monkeypatch, sessions, tmp_path):
+    import json
+    from unittest.mock import Mock
+
+    from controllers.gui.chat_message_actions_view_model import ChatMessageActionsViewModel
+    from services import desktop_access
+    from ui.windows.app_window_base import AppWindowBase
+
+    transition(sessions, hardcore(sessions))
+    scope = sessions.desktop_sandbox_scope("Kind")
+    monkeypatch.setattr(desktop_access, "services", lambda: SimpleNamespace(get_optional=lambda _: sessions))
+    guard = (123, 5, True)
+    view = SimpleNamespace(
+        chat_scoped_sandbox_visible=True, chat_history_only=True, chat_history_guard=guard,
+        _visible_sandbox_scope=scope,
+        _shell_actions=SimpleNamespace(sandbox_scope_current=desktop_access.desktop_sandbox_scope_current),
+    )
+    assert AppWindowBase._chat_context_allowed(view, (guard, scope))
+    assert not AppWindowBase._chat_context_allowed(view, None)
+    assert not AppWindowBase._chat_context_allowed(view, ((123, 3, True), scope))
+    monkeypatch.setenv("NEUROMITA_BASE_DIR", str(tmp_path))
+    contexts = tmp_path / "SavedMessages" / "request_contexts"
+    contexts.mkdir(parents=True)
+    sample_id = "ctx_" + "a" * 32
+    (contexts / f"{sample_id}.json").write_text(json.dumps({"messages": ["exact"]}), encoding="utf-8")
+    (contexts.parent / "last_request_context.json").write_text(json.dumps({"messages": ["unrelated"]}), encoding="utf-8")
+    model = SimpleNamespace(_finetune=Mock())
+    assert ChatMessageActionsViewModel._load_context(model, sample_id, exact_only=True) == ({"messages": ["exact"]}, False)
+    assert ChatMessageActionsViewModel._load_context(model, "", exact_only=True) == (None, False)
+    model._finetune.load_samples.assert_not_called()
+    view.chat_scoped_sandbox_visible = False
+    assert not AppWindowBase._chat_context_allowed(view, (guard, scope))
+
+
 def test_hardcore_lazy_history_reads_exact_bounded_pages_and_rejects_stale_same_owner(monkeypatch, sessions, qt_app):
     from unittest.mock import Mock, patch
 
     from controllers.gui import chat_panel_view_model as panel_vm
     from domain.hardcore_chat import HARDCORE_CHAT_PAGE_SIZE
     from ui.widgets.chat_panel_presentation import (ChatHardcorePageRequested, ChatHardcorePerspectiveSelected,
-                                                     ChatModeSelected, ChatRefreshHardcore)
+                                                     ChatHistorySelected, ChatRefreshHardcore)
 
     runtime = sessions.runtime
     regular = runtime.timeline
@@ -548,6 +672,7 @@ def test_hardcore_lazy_history_reads_exact_bounded_pages_and_rejects_stale_same_
     binding = SimpleNamespace(get_optional=lambda cls: sessions if cls is UnitySessions else None)
     monkeypatch.setattr(panel_vm, "use", lambda *_: settings)
     monkeypatch.setattr(panel_vm, "services", lambda: binding)
+    monkeypatch.setattr(panel_vm, "desktop_history_only", sessions.active_requires_exact_actor_memory)
     model = panel_vm.ChatPanelViewModel(host=None, backend_ready=lambda: True)
     model._capture_timer.stop()
     immediate = lambda _, worker, apply: apply(worker())
@@ -555,9 +680,9 @@ def test_hardcore_lazy_history_reads_exact_bounded_pages_and_rejects_stale_same_
     texts = lambda: [row.content for row in model.state.hardcore_transcript]
     try:
         with patch.object(runtime.history_queries, "messages", side_effect=AssertionError("Unbounded read forbidden")):
-            model.dispatch(ChatModeSelected(True))
+            model.dispatch(ChatRefreshHardcore())
             model.dispatch(ChatHardcorePerspectiveSelected(a.owner_id))
-            assert model.state.read_only and model.state.composer_locked
+            assert model.state.read_only
             assert texts() == [f"exact A {n:03}" for n in range(57, 107)]
             jobs = []
             model.run_coalesced = lambda _, worker, apply: jobs.append((worker, apply))
@@ -596,16 +721,16 @@ def test_hardcore_lazy_history_reads_exact_bounded_pages_and_rejects_stale_same_
             callback((active, rev, old_page, roster))
             assert texts() == [f"exact A {n:03}" for n in range(57, 107)]
 
-            # A user starts paging, opens Sandbox, and returns to Hardcore.
+            # Changing history twice during a read must discard the old page.
             model.run_coalesced = lambda _, worker, apply: jobs.append((worker, apply))
             model.dispatch(ChatHardcorePageRequested(older=True))
             late_worker, late_apply = jobs.pop()
             frozen = late_worker()
             model.run_coalesced = immediate
-            model.dispatch(ChatModeSelected(False))
-            assert not model.state.read_only and not texts()
+            model.dispatch(ChatHistorySelected(False))
+            assert model.state.read_only and model.state.show_scoped_sandbox and not texts()
             assert runtime.selection.branch_id == run.branch_id
-            model.dispatch(ChatModeSelected(True))
+            model.dispatch(ChatHistorySelected(True))
             assert model.state.read_only
             before = texts()
             late_apply(frozen)

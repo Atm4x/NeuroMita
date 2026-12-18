@@ -424,6 +424,8 @@ class ChatController(ChatService, GenerationActivityService):
         )
 
     def _on_cancel_active_generations(self, event: Event) -> int:
+        if self._ambient_hardcore_blocks_desktop_edit():
+            return 0
         with self._inflight_lock:
             tokens = tuple(token for token, _character_id in self._active_generations.values())
         for token in tokens:
@@ -1302,6 +1304,11 @@ class ChatController(ChatService, GenerationActivityService):
         data = event.data or {}
         desktop = data.get("desktop_sandbox_scope")
         route_guard = data.get("desktop_chat_guard")
+        if self._ambient_hardcore_blocks_desktop_edit() and (
+            desktop is not None
+            or parse_player_message_source(data.get("player_message_source")) is PlayerMessageSource.APPLICATION
+        ):
+            return
         if desktop is not None and (
                 type(desktop) is not DesktopSandboxScope or desktop.character_id != data.get("character_id")
                 or not isinstance(route_guard, tuple) or len(route_guard) != 3 or route_guard[2] is not True
@@ -1499,6 +1506,8 @@ class ChatController(ChatService, GenerationActivityService):
         self.staged_images.clear()
 
     def _on_stage_image(self, event: Event):
+        if self._ambient_hardcore_blocks_desktop_edit():
+            return
         image_data = (event.data or {}).get("image_data")
         if image_data:
             if isinstance(image_data, bytes):
@@ -1507,6 +1516,8 @@ class ChatController(ChatService, GenerationActivityService):
                 self.staged_images.append(image_data)
 
     def _on_clear_staged_images(self, event: Event):
+        if self._ambient_hardcore_blocks_desktop_edit():
+            return
         self.clear_staged_images()
 
     # ── Debug panel helpers ──────────────────────────────────────────────────
@@ -2016,6 +2027,8 @@ class ChatController(ChatService, GenerationActivityService):
             })
 
     def _on_insert_system_message(self, event: Event):
+        if self._ambient_hardcore_blocks_desktop_edit():
+            return
         import uuid
         import datetime
         data = event.data or {}
@@ -2057,6 +2070,8 @@ class ChatController(ChatService, GenerationActivityService):
         })
 
     def _on_save_snapshot(self, event: Event):
+        if self._ambient_hardcore_blocks_desktop_edit():
+            return
         data = event.data or {}
         character_id = data.get("character_id", "") or self._get_current_character_id()
         character = self._get_character_ref(character_id)
@@ -2074,6 +2089,8 @@ class ChatController(ChatService, GenerationActivityService):
             logger.warning(f"[ChatController] SAVE_SNAPSHOT: не удалось сохранить для {character_id}")
 
     def _on_load_snapshot(self, event: Event):
+        if self._ambient_hardcore_blocks_desktop_edit():
+            return
         import json
         data = event.data or {}
         file_path = data.get("file_path", "")

@@ -5,6 +5,7 @@ from collections.abc import Callable
 from typing import Any
 
 from domain.hardcore_chat import HardcoreReplyRef, HardcoreTranscriptCursor, HardcoreTranscriptRow
+from domain.timeline.models import TimelineSelection
 from ui.mvvm import UiEffect, UiIntent
 from services.contracts import ASRCaptureState, DialogueRuntimeSnapshot
 
@@ -24,9 +25,11 @@ class ChatPanelState:
     dialogue_snapshot: DialogueRuntimeSnapshot | None = None
     capture: ASRCaptureState = ASRCaptureState()
     capture_owned: bool = False
-    hardcore_selected: bool = False
     hardcore_active: bool = False
-    sandbox_selected: bool = False
+    hardcore_selected: bool | None = None
+    sandbox_history_character: str = ""
+    sandbox_history_characters: tuple[str, ...] = ()
+    session_selection: TimelineSelection | None = None
     mode_revision: int = 0
     hardcore_transcript: tuple[HardcoreTranscriptRow, ...] = ()
     hardcore_roster: tuple[tuple[str, str], ...] = ()
@@ -41,14 +44,16 @@ class ChatPanelState:
     show_chat_timestamps: bool = True
 
     @property
-    def read_only(self) -> bool:
-        return self.hardcore_selected or (self.hardcore_active and not self.sandbox_selected)
+    def show_hardcore(self) -> bool:
+        return self.hardcore_active if self.hardcore_selected is None else self.hardcore_selected
 
     @property
-    def composer_locked(self) -> bool:
-        # Until the native request path can pin a Sandbox turn, never send a
-        # desktop turn to the ambient game branch.
-        return self.read_only or self.hardcore_active
+    def read_only(self) -> bool:
+        return self.hardcore_active or self.show_hardcore
+
+    @property
+    def show_scoped_sandbox(self) -> bool:
+        return self.hardcore_active and not self.show_hardcore
 
     @property
     def asr_busy(self) -> bool:
@@ -77,8 +82,13 @@ class ChatPanelActions:
 
 
 @dataclass(frozen=True, slots=True)
-class ChatModeSelected(UiIntent):
+class ChatHistorySelected(UiIntent):
     hardcore: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ChatSandboxPerspectiveSelected(UiIntent):
+    character_id: str
 
 
 @dataclass(frozen=True, slots=True)

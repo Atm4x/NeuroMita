@@ -944,13 +944,14 @@ class UnitySessionTests(unittest.TestCase):
             refs = {row.reply.event_id: row.reply for row in rows if row.reply}
             jobs = []
             model = SimpleNamespace(
-                state=ChatPanelState(hardcore_selected=True, hardcore_active=True,
+                state=ChatPanelState(hardcore_active=True,
                                      hardcore_transcript=rows),
                 run_latest=lambda _name, worker, apply, _error: jobs.append((worker, apply)),
                 emit_effect=Mock(),
             )
             registry = SimpleNamespace(get_optional=lambda cls: self.service if cls is UnitySessions else None)
-            with patch.object(panel_vm, "services", return_value=registry):
+            with (patch.object(panel_vm, "services", return_value=registry),
+                  patch.object(panel_vm, "desktop_history_only", return_value=True)):
                 panel_vm.ChatPanelViewModel._open_hardcore_reply_context(model, refs[a_reply])
                 worker, apply = jobs.pop()
                 read = worker()

@@ -6,6 +6,7 @@ from main_logger import logger
 from managers.character_manager import CharacterManager
 from services.character_registry import ManagedCharacterRegistry
 from services.contracts import CharacterRegistry
+from services.desktop_access import desktop_history_only
 
 
 class CharacterController:
@@ -102,6 +103,8 @@ class CharacterController:
         return self._on_reload_data(event)
 
     def _on_clear_history(self, event: Event):
+        if desktop_history_only():
+            return False
         ch = self._character_for_event(event)
         if ch and hasattr(ch, "clear_history"):
             ch.clear_history()
@@ -110,6 +113,8 @@ class CharacterController:
         return False
 
     def _on_clear_all_histories(self, event: Event):
+        if desktop_history_only():
+            return False
         self.character_manager.clear_all_histories()
         self.event_bus.emit(Events.Character.HISTORY_CLEARED, {"all_characters": True})
         return True

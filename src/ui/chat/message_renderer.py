@@ -336,6 +336,7 @@ def insert_message(
     delivery_error="",
     read_only=False,
     scoped_edit=None,
+    read_only_response_context=None,
 ):
     chat_window = getattr(gui, "chat_window", None)
     if chat_window is None:
@@ -563,6 +564,7 @@ def insert_message(
                 show_tail=is_last,
                 read_only=read_only,
                 scoped_edits=scoped_edit is not None and is_last and bool(message_id),
+                read_only_response_context=read_only_response_context if is_last else None,
             )
             if not read_only and (message_id or context_snapshot_id or _ft_sample_id):
                 _connect_widget_signals(
@@ -598,6 +600,7 @@ def insert_message(
             parent=chat_parent,
             read_only=read_only,
             scoped_edits=scoped_edit is not None and bool(message_id),
+            read_only_response_context=read_only_response_context,
         )
         if not read_only and (message_id or context_snapshot_id or _ft_sample_id):
             _connect_widget_signals(

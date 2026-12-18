@@ -352,16 +352,14 @@ def test_hardcore_chat_can_read_and_refresh_but_cannot_send_or_clear(app):
 
     from ui.chat.message_widget import MessageWidget
     from ui.widgets.chat_panel_presentation import (ChatHardcorePerspectiveSelected, ChatHardcoreReplyContextRequested,
-                                                    ChatModeSelected, ChatRefreshHardcore)
+                                                    ChatHistorySelected, ChatRefreshHardcore)
 
     vm = ComposerViewModel()
     actions = ChatPanelActions(*(Mock() for _ in range(7)))
     panel = ChatPanel(None, vm, actions)
     panel.show()
-    panel._hardcore_mode.click()
-    assert vm.dispatch.call_args.args[0] == ChatModeSelected(True)
     reply = HardcoreReplyRef("session", "branch", "owner", "event")
-    panel.render(replace(vm.state, hardcore_selected=True, can_send=True, active_generation_count=1,
+    panel.render(replace(vm.state, hardcore_active=True, can_send=True, active_generation_count=1,
                          hardcore_roster=(("exact-a", "Kind"), ("exact-b", "Kind")),
                          hardcore_transcript=(HardcoreTranscriptRow(1, "12:00", "Player", "Hello from the game"),
                                               HardcoreTranscriptRow(2, "12:01", "Kind", "I heard you.", reply),
@@ -400,12 +398,12 @@ def test_hardcore_chat_can_read_and_refresh_but_cannot_send_or_clear(app):
     actions.clear_chat.assert_not_called()
     panel._refresh_history()
     assert isinstance(vm.dispatch.call_args.args[0], ChatRefreshHardcore)
-    panel.render(replace(vm.state, hardcore_active=True, hardcore_selected=True))
-    assert panel._sandbox_mode.isEnabled()
     panel._sandbox_mode.click()
-    assert vm.dispatch.call_args.args[0] == ChatModeSelected(False)
-    assert panel._composer.isHidden()  # a click does not grant writes before projection changes
-    panel.render(replace(vm.state, hardcore_active=True, sandbox_selected=True, can_send=True))
+    assert vm.dispatch.call_args.args[0] == ChatHistorySelected(False)
+    panel.render(replace(vm.state, hardcore_active=True, hardcore_selected=False, mode_revision=1))
+    assert panel.chat_window.isVisible() and panel._composer.isHidden()
+    assert not panel.send_button.isEnabled()
+    panel.render(replace(vm.state, hardcore_active=False, can_send=True))
     assert panel._composer.isVisible() and panel._hardcore_chat.isHidden()
     assert panel._hardcore_chat.message_count() == 0
     panel.close()
@@ -422,7 +420,7 @@ def test_hardcore_poll_reuses_bubbles_but_never_leaves_removed_messages(app):
     sandbox_row = MessageWidget(content_text="Only in Sandbox")
     panel.chat_window.add_message_widget(sandbox_row)
     rows = (HardcoreTranscriptRow(1, "12:00", "Kind", "First"), HardcoreTranscriptRow(2, "12:01", "Crazy", "Second"))
-    state = replace(vm.state, hardcore_selected=True, hardcore_transcript=rows)
+    state = replace(vm.state, hardcore_active=True, hardcore_transcript=rows)
     panel.render(state)
     first, second = panel._hardcore_chat._messages
 
@@ -454,7 +452,7 @@ def test_hardcore_scroll_loads_once_and_preserves_the_visible_anchor(app):
     panel.show()
     cursor = HardcoreTranscriptCursor("session", "branch", ("actor",), 42)
     rows = tuple(HardcoreTranscriptRow(i, "", "Kind", f"Newest line {i}") for i in range(42, 62))
-    state = replace(vm.state, hardcore_selected=True, hardcore_projection_id="branch",
+    state = replace(vm.state, hardcore_active=True, hardcore_projection_id="branch",
                     hardcore_transcript=rows, hardcore_older=cursor)
     panel.render(state)
     app.processEvents()
@@ -508,7 +506,7 @@ def test_hardcore_empty_and_short_transcripts_never_refill_themselves(app):
     panel.resize(620, 520)
     panel.show()
     cursor = HardcoreTranscriptCursor("session", "branch", ("actor",), 10)
-    state = replace(vm.state, hardcore_selected=True, hardcore_projection_id="branch", hardcore_older=cursor)
+    state = replace(vm.state, hardcore_active=True, hardcore_projection_id="branch", hardcore_older=cursor)
     panel.render(state)
     app.processEvents()
     vm.dispatch.reset_mock()

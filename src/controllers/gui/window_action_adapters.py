@@ -35,10 +35,11 @@ class ShellActionsAdapter(_BoundActions):
         self._target.clear_chat()
         return True
 
-    def update_desktop_sandbox_message(self, scope, view_guard, message_id, *, edit=False):
-        if self._target is None:
-            return False, ""
-        return self._target.update_desktop_sandbox_message(scope, view_guard, message_id, edit=edit)
+    def desktop_history_only(self) -> bool:
+        return bool(self._target and self._target.desktop_history_only())
+
+    def sandbox_scope_current(self, scope) -> bool:
+        return bool(self._target and self._target.sandbox_scope_current(scope))
 
     def cancel_active_generations(self) -> None:
         if self._target is not None:

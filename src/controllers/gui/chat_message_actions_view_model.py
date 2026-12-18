@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from controllers.gui.intent_view_model import IntentViewModel
+from services.desktop_access import desktop_history_only
 from ui.chat.message_actions_presentation import (
     DeleteChatMessage,
     EditChatMessage,
@@ -48,6 +49,9 @@ class ChatMessageActionsViewModel(IntentViewModel[_ChatMessageActionsState]):
             return None
 
     def dispatch(self, intent: Any) -> None:
+        scoped_context = isinstance(intent, ViewChatSampleContext) and intent.history_guard is not None
+        if desktop_history_only() and not scoped_context:
+            return
         if isinstance(intent, DeleteChatMessage):
             self._events.publish(
                 UiTopic.CHAT_DELETE_MESSAGE,
@@ -94,14 +98,14 @@ class ChatMessageActionsViewModel(IntentViewModel[_ChatMessageActionsState]):
         if isinstance(intent, ViewChatSampleContext):
             self.run_latest(
                 "chat-sample-context",
-                lambda: self._load_context(intent.sample_id),
-                lambda result: self._emit_context_result(result, intent.initial_tab),
+                lambda: self._load_context(intent.sample_id, exact_only=scoped_context),
+                lambda result: self._emit_context_result(result, intent.initial_tab, intent.history_guard),
                 lambda error: self.emit_effect(
-                    ShowChatSampleContextError(format_exception(error), not_found=False)
+                    ShowChatSampleContextError(format_exception(error), history_guard=intent.history_guard)
                 ),
             )
 
-    def _load_context(self, sample_id: str) -> tuple[dict[str, Any] | None, bool]:
+    def _load_context(self, sample_id: str, *, exact_only: bool = False) -> tuple[dict[str, Any] | None, bool]:
         normalized = str(sample_id or "").strip()
         base = str(os.environ.get("NEUROMITA_BASE_DIR", "") or "").strip()
         if re.fullmatch(r"ctx_[0-9a-f]{32}", normalized, flags=re.IGNORECASE):
@@ -111,6 +115,8 @@ class ChatMessageActionsViewModel(IntentViewModel[_ChatMessageActionsState]):
                 with open(path, encoding="utf-8") as handle:
                     payload = json.load(handle)
                 return (dict(payload), False) if isinstance(payload, dict) else (None, False)
+            return None, False
+        if exact_only:
             return None, False
         if normalized:
             samples = self._finetune.load_samples()
@@ -137,15 +143,17 @@ class ChatMessageActionsViewModel(IntentViewModel[_ChatMessageActionsState]):
         self,
         result: tuple[dict[str, Any] | None, bool],
         initial_tab: str,
+        history_guard: tuple | None = None,
     ) -> None:
         data, used_fallback = result
         if data is None:
-            self.emit_effect(ShowChatSampleContextError("", not_found=True))
+            self.emit_effect(ShowChatSampleContextError("", not_found=True, history_guard=history_guard))
             return
         self.emit_effect(
             ShowChatSampleContext(
                 data=data,
                 initial_tab=str(initial_tab or "request"),
                 used_fallback=bool(used_fallback),
+                history_guard=history_guard,
             )
         )

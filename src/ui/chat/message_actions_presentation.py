@@ -51,6 +51,7 @@ class RateChatSample(UiIntent):
 class ViewChatSampleContext(UiIntent):
     sample_id: str
     initial_tab: str = "request"
+    history_guard: tuple | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,9 +59,11 @@ class ShowChatSampleContext(UiEffect):
     data: Any
     initial_tab: str
     used_fallback: bool = False
+    history_guard: tuple | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class ShowChatSampleContextError(UiEffect):
     message: str
     not_found: bool = False
+    history_guard: tuple | None = None
