@@ -405,6 +405,11 @@ class UnitySessionTests(unittest.TestCase):
         with self.assertRaises(StateUnavailable):
             self.runtime.capture()
         self.restart()
+        scope = self.service.desktop_sandbox_scope("Kind")
+        desktop = self.service.desktop_sandbox_runtime(scope)
+        self.assertEqual(desktop.capture(character_id="Kind").selection.branch_id, original)
+        with desktop.writing() as timeline:
+            self.assertEqual(timeline.branch_id, original)
         self.assertEqual(end("death-one"), receipt)
         with self.assertRaises(TimelineConflict):
             end("other-death")
@@ -474,6 +479,24 @@ class UnitySessionTests(unittest.TestCase):
         self.runtime.capture()
         with self.assertRaises(InvalidTimelineOperation):
             self.prepare("resume-reset", "resume", target_branch_id=run["target_branch_id"])
+
+    def test_inactive_hardcore_accepts_exact_death_receipt_without_invalidating_sandbox(self):
+        sandbox = self.runtime.selection.branch_id
+        self.prepare_hardcore("iron-start")
+        run = self.finish("iron-start")
+        self.prepare("back-to-sandbox", "resume", target_branch_id=sandbox)
+        self.finish("back-to-sandbox")
+        ticket = self.runtime.state.current_ticket()
+        end = dict(operation_id="offline-death", expected_branch_id=run["target_branch_id"],
+                   session_id=run["target_session_id"])
+        with self.assertRaises(InvalidTimelineOperation):
+            self.call("hardcore_end", **dict(end, expected_branch_id=sandbox))
+        receipt = self.call("hardcore_end", **end)
+        self.assertTrue(self.runtime.state.is_current(ticket))
+        self.restart()
+        self.assertEqual(self.call("hardcore_end", **end), receipt)
+        self.assertIsNone(self.store.open_hardcore("desktop"))
+        self.assertEqual(self.runtime.capture().selection.branch_id, sandbox)
 
     def test_closed_ironman_can_switch_to_sandbox_without_copying_any_closed_state(self):
         sandbox = self.runtime.selection.branch_id
@@ -1195,6 +1218,34 @@ class ActorIdentityWireTests(unittest.IsolatedAsyncioTestCase):
                 await TimelineAction().handle(request, context)
             self.assertEqual(wire.await_args.args[1]["ok"], expected)
         timeline.handle.assert_called_once_with(request)
+
+    async def test_timeline_mutations_require_owner_and_desktop_can_read(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock
+        from game_connections.handlers.actions.timeline import TimelineAction
+
+        timeline = Mock()
+        wire = AsyncMock()
+        server = SimpleNamespace(send_json=wire, owns_player_input=Mock())
+        action = TimelineAction()
+        mutations = ("prepare", "commit", "abort", "ack", "reconnect", "rename",
+                     "hardcore_end", "hardcore_reset")
+        reads = ("catalog", "status", "hardcore_readiness")
+        with patch("game_connections.handlers.actions.timeline.use", return_value=timeline):
+            for role, owns_input in (("desktop", False), ("game", False), ("game", True)):
+                server.owns_player_input.return_value = owns_input
+                context = SimpleNamespace(client_role=role, client_id="client", writer=object(), server=server)
+                for command in mutations + reads:
+                    with self.subTest(role=role, owns_input=owns_input, command=command):
+                        timeline.reset_mock()
+                        request = {"req_id": "test", "command": command}
+                        await action.handle(request, context)
+                        admitted = owns_input or command in reads
+                        self.assertEqual(wire.await_args.args[1]["ok"], admitted)
+                        if admitted:
+                            timeline.handle.assert_called_once_with(request)
+                        else:
+                            timeline.handle.assert_not_called()
 
     async def test_unscoped_hardcore_task_is_rejected_before_canonical_ingress(self):
         from types import SimpleNamespace

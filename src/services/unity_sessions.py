@@ -94,10 +94,9 @@ class UnitySessions:
         self.restoration.branch_policy_guard = self._admit_branch_policy
         self.restoration.allow_origin_checkpoint = self._allows_origin_checkpoint
         self.restoration.allows_forward_event = self._is_exact_actor_overlay
+        self.runtime.branch_admission = self._admit_live_branch
         if store.pending(self.runtime.workspace_name):
             self.runtime.state.poison("Unity session transition requires reconciliation")
-        elif self._ended_session(self.runtime.timeline.branch.session_id):
-            self.runtime.state.poison("The Ironman run has ended")
 
     @staticmethod
     def _identity(value):
@@ -186,6 +185,10 @@ class UnitySessions:
     def _ended_session(self, session_id):
         return bool((self.store.hardcore_policy(session_id) or {}).get("ended_event_id"))
 
+    def _admit_live_branch(self, branch):
+        if self._ended_session(branch.session_id):
+            raise StateUnavailable("The Ironman run has ended")
+
     def active_requires_exact_actor_memory(self):
         return self.store.hardcore_policy(self.runtime.timeline.branch.session_id) is not None
 
@@ -242,10 +245,7 @@ class UnitySessions:
 
     def _settle_admission(self):
         with self.runtime.state.bind(self.runtime.state.current_ticket()), self.runtime.state.exclusive():
-            if self._ended_session(self.runtime.timeline.branch.session_id):
-                self.runtime.state.poison("The Ironman run has ended")
-            else:
-                self.runtime.state.recovered()
+            self.runtime.state.recovered()
 
     def _end_hardcore(self, operation_id, request, *, reset=False):
         if reset != operation_id.startswith("hardcore-reset-"):
@@ -263,14 +263,11 @@ class UnitySessions:
             raise TimelineConflict("That Ironman run is already closed or there is a pending transition")
         with self.runtime.state.exclusive():
             is_active = self.runtime.selection.branch_id == branch_id
-            if self.runtime.state.poisoned or (not reset and not is_active):
+            if self.runtime.state.poisoned:
                 raise TimelineConflict("The selected Ironman run cannot be closed right now")
-            if reset and self.store.open_hardcore(self.runtime.workspace_name) != session_id:
-                raise TimelineConflict("Only the current open Ironman run can be reset")
+            if self.store.open_hardcore(self.runtime.workspace_name) != session_id:
+                raise TimelineConflict("Only the current open Ironman run can be closed")
             self.store.close_hardcore(session_id, self.runtime.workspace_name, operation_id)
-            if is_active:
-                self.runtime.state.invalidate()
-                self.runtime.state.poison("The Ironman run has ended")
         if is_active:
             self.runtime.cancel_active_turns("The Ironman run has ended")
         return response
@@ -463,6 +460,7 @@ class UnitySessions:
         branch = self.runtime.timeline.branch
         if request.get("expected_branch_id") != branch.branch_id:
             raise TimelineConflict("The saved world belongs to another active branch")
+        self._admit_live_branch(branch)
         snapshot = self._snapshot(request.get("snapshot"))
         checkpoints = self.store.checkpoints(branch.branch_id)
         target = next((item for item in checkpoints if item["snapshot"] == snapshot), None)
@@ -682,7 +680,7 @@ class UnitySessions:
         else:
             source = self.runtime.timeline.branch
             source_ended = self._ended_session(source.session_id)
-            if self.store.pending(self.runtime.workspace_name) or (self.runtime.state.poisoned and not source_ended):
+            if self.store.pending(self.runtime.workspace_name) or self.runtime.state.poisoned:
                 raise TimelineConflict("Recover the pending operation first")
             if request.get("expected_branch_id") != source.branch_id:
                 raise TimelineConflict("The active Python branch differs from Unity")

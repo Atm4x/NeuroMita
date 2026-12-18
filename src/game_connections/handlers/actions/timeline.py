@@ -9,14 +9,18 @@ from core.state_barrier import StateUnavailable
 
 
 class TimelineAction:
+    _READ_ONLY = ("catalog", "hardcore_readiness", "status")
+
+    def _dispatch(self, request, ctx):
+        if request.get("command") not in self._READ_ONLY and (
+                ctx.client_role != "game" or not ctx.server.owns_player_input(ctx.client_id)):
+            raise InvalidTimelineOperation("Only the current game input owner can modify Unity sessions")
+        return use(UnitySessions).handle(request)
+
     async def handle(self, request, ctx):
         response = {"type": "timeline_result", "req_id": request.get("req_id"), "protocol_version": 1}
         try:
-            exact_game_operation = (request.get("command") in {"hardcore_actor_bind", "hardcore_actor_death"} or
-                                    request.get("command") == "prepare" and request.get("source_kind") is not None)
-            if exact_game_operation and (ctx.client_role != "game" or not ctx.server.owns_player_input(ctx.client_id)):
-                raise InvalidTimelineOperation("Only the current game input owner can perform this exact operation")
-            response["body"] = await asyncio.to_thread(use(UnitySessions).handle, request)
+            response["body"] = await asyncio.to_thread(self._dispatch, request, ctx)
             response["ok"] = True
         except Exception as exc:
             message = str(exc) if isinstance(exc, (InvalidTimelineOperation, TimelineConflict, StateUnavailable)) else (

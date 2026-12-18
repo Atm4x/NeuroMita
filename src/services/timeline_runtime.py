@@ -28,6 +28,7 @@ class SessionTimelineRuntime:
         self._lock = RLock()
         self.state = state or StateBarrier()
         self.restoration = None
+        self.branch_admission = None
         self._cancellations = {}
         self._turn: ContextVar[TimelineTurn | None] = ContextVar("session_timeline_turn", default=None)
         if workspace.selection(workspace_name) is None:
@@ -64,7 +65,10 @@ class SessionTimelineRuntime:
         with self.state.access(wait=True), self._lock:
             selection = self.selection
             timeline = SessionTimeline(self.repository, selection.branch_id)
-            head = timeline.branch.head_sequence
+            branch = timeline.branch
+            if self.branch_admission is not None:
+                self.branch_admission(branch)
+            head = branch.head_sequence
             epoch = (self.repository.context_epoch(selection.branch_id, character_id, through=head)
                      if character_id else 0)
             return TimelineTurn(
@@ -93,6 +97,8 @@ class SessionTimelineRuntime:
         turn = self._turn.get()
         if turn is not None and turn.selection != self.selection:
             raise ConcurrentTimelineWrite("The active session changed while the turn was running")
+        if self.branch_admission is not None:
+            self.branch_admission(self.timeline.branch)
         if turn and turn.character_id:
             epoch = self.repository.context_epoch(turn.selection.branch_id, turn.character_id)
             if epoch != turn.context_epoch:
