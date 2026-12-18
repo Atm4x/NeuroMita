@@ -320,6 +320,9 @@ class MainController:
         restoration.recover()
         from infrastructure.timeline.unity_sessions import SQLiteUnitySessions
         from services.unity_sessions import UnitySessions
+        from managers.unity_retry_store import UnityRetryStore
+        # Recover interrupted deliveries before UnitySessions closes admission for pending transitions.
+        UnityRetryStore.recover_interrupted_attempts()
         services().register(UnitySessions, UnitySessions(restoration,
             SQLiteUnitySessions(DatabaseManager().get_connection),
             provider_health=self.model_controller.model.request_runner.provider_health,

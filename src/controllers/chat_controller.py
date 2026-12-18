@@ -235,7 +235,6 @@ class ChatController(ChatService, GenerationActivityService):
         # генерация упала и ход не попал в историю (write_turn не вызывался).
         self._last_ui_request: dict | None = None
         self._ui_requests_by_message_id: dict[str, dict] = {}
-        UnityRetryStore.recover_interrupted_attempts()
         self._subscribe_to_events()
 
     @property
