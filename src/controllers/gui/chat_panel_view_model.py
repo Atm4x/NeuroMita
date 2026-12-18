@@ -59,6 +59,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         self._capture_session = f"desktop:{uuid.uuid4().hex}"
         self._capture_generation = 0
         self._capture_requested = False
+        self._sandbox_exit_target = ""
         self._capture_timer = QTimer(self)
         self._capture_timer.setInterval(800)
         self._capture_timer.timeout.connect(self._refresh_capture)
@@ -116,13 +117,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             self._refresh_hardcore_view()
             return
         if isinstance(intent, ChatSandboxPerspectiveSelected):
-            if (self.state.show_scoped_sandbox and desktop_hardcore_selected()
-                    and intent.character_id in self.state.sandbox_history_characters
-                    and intent.character_id != self.state.sandbox_history_character):
-                self.update_state(
-                    sandbox_history_character=intent.character_id,
-                    mode_revision=self.state.mode_revision + 1,
-                )
+            self._select_sandbox_perspective(intent.character_id)
             return
         if isinstance(intent, ChatHardcorePerspectiveSelected):
             owner_id = intent.owner_id
@@ -151,6 +146,11 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
                 self._refresh_hardcore_view()
             return
         if isinstance(intent, ChatRefreshHardcore):
+            if intent.reload and self.state.show_hardcore:
+                self._hardcore_revision = None
+                self.update_state(hardcore_transcript=(), hardcore_cursor=None, hardcore_older=None,
+                                  hardcore_loading_older=False,
+                                  hardcore_navigation_revision=self.state.hardcore_navigation_revision + 1)
             self._refresh_hardcore_view()
             return
         if isinstance(intent, ChatHardcoreReplyContextRequested):
@@ -184,23 +184,54 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         if isinstance(intent, ChatCaptureScreenRequested):
             self._capture_screen()
 
+    def _select_sandbox_perspective(self, character_id: str) -> None:
+        state = self.state
+        if state.show_hardcore or (character_id and character_id not in state.sandbox_history_characters):
+            return
+        active = desktop_hardcore_selected()
+        if active != state.hardcore_active:
+            self._refresh_hardcore_view()
+            return
+        self._sandbox_exit_target = ""
+        if not character_id:
+            if not state.sandbox_all:
+                self._release_history_capture()
+                self.update_state(sandbox_all=True, mode_revision=state.mode_revision + 1)
+            return
+        if active:
+            if state.sandbox_all or character_id != state.sandbox_history_character:
+                self.update_state(sandbox_all=False, sandbox_history_character=character_id,
+                                  mode_revision=state.mode_revision + 1)
+            return
+        registry = services().get_optional(CharacterRegistry)
+        if registry is not None and character_id == registry.current_id():
+            if state.sandbox_all:
+                self.update_state(character_id=character_id, sandbox_all=False, mode_revision=state.mode_revision + 1)
+            return
+        if state.sandbox_all:
+            self._sandbox_exit_target = character_id
+        self._bus.emit(Events.Character.SET_CURRENT, {"character_id": character_id, "reload_data": True})
+
+    def _release_history_capture(self) -> None:
+        self._capture_requested = False
+        speech = services().get_optional(SpeechService)
+        if speech is not None:
+            speech.release_radio_capture(self._capture_session)
+
     def _set_history_view(self, active: bool, selected: bool | None = None) -> None:
         live = desktop_history_only()
         if (active or selected) and not self.state.read_only:
-            self._capture_requested = False
-            speech = services().get_optional(SpeechService)
-            if speech is not None:
-                speech.release_radio_capture(self._capture_session)
+            self._release_history_capture()
+        self._sandbox_exit_target = ""
         self._hardcore_revision = None
         characters = self.state.sandbox_history_characters
         character = self.state.sandbox_history_character
-        if active and (selected is False or (selected is None and not live)):
-            registry = services().get_optional(CharacterRegistry)
-            if registry is not None:
-                characters = tuple(str(cid) for cid in registry.all_ids())
-                if character not in characters:
-                    current = str(registry.current_id() or "")
-                    character = current if current in characters else next(iter(characters), "")
+        registry = services().get_optional(CharacterRegistry)
+        if registry is not None:
+            characters = tuple(str(cid) for cid in registry.all_ids())
+            if character not in characters:
+                current = str(registry.current_id() or "")
+                character = current if current in characters else next(iter(characters), "")
         self.update_state(
             hardcore_active=active,
             hardcore_live=live,
@@ -333,8 +364,9 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         self.run_latest("hardcore-reply-context", worker, applied, lambda _error: applied(None))
 
     def refresh(self) -> None:
-        def worker() -> tuple[str, tuple[str, str] | None, bool, int]:
-            character_id = str(use(CharacterRegistry).current_id() or "")
+        def worker():
+            registry = use(CharacterRegistry)
+            character_id = str(registry.current_id() or "")
             activity = services().get_optional(GenerationActivityService)
             active_count = activity.active_generation_count() if activity is not None else 0
             return (
@@ -342,13 +374,26 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
                 self._block_reason(character_id),
                 bool(self._backend_ready()),
                 active_count,
+                tuple(str(cid) for cid in registry.all_ids()),
             )
 
-        def applied(payload: tuple[str, tuple[str, str] | None, bool, int]) -> None:
-            character_id, reason, backend_ready, active_count = payload
+        def applied(payload) -> None:
+            character_id, reason, backend_ready, active_count, characters = payload
             warning, category = reason if reason is not None else ("", "api")
+            state = self.state
+            exit_all = (state.show_sandbox_all and not state.hardcore_active and not desktop_hardcore_selected()
+                        and bool(character_id) and character_id == self._sandbox_exit_target)
+            if exit_all:
+                self._sandbox_exit_target = ""
+            selected = state.sandbox_history_character
             self.update_state(
                 character_id=character_id,
+                sandbox_all=state.sandbox_all and not exit_all,
+                sandbox_history_characters=characters,
+                sandbox_history_character=selected if selected in characters else character_id,
+                mode_revision=state.mode_revision + int(exit_all or (
+                    state.show_scoped_sandbox and (characters != state.sandbox_history_characters)
+                )),
                 blocked=reason is not None,
                 warning=warning,
                 settings_category=category,

@@ -11,6 +11,10 @@ from ui.mvvm import UiEffect, UiIntent
 from services.contracts import ASRCaptureState, DialogueRuntimeSnapshot
 
 
+def sandbox_perspective_items(characters):
+    return [("Все Миты", "All Mitas", ""), *characters]
+
+
 def hardcore_perspective_items(roster):
     counts = Counter(template for _, template in roster)
     display_number: Counter[str] = Counter()
@@ -42,6 +46,7 @@ class ChatPanelState:
     hardcore_selected: bool | None = None
     sandbox_history_character: str = ""
     sandbox_history_characters: tuple[str, ...] = ()
+    sandbox_all: bool = False
     session_selection: TimelineSelection | None = None
     mode_revision: int = 0
     hardcore_transcript: tuple[HardcoreTranscriptRow, ...] = ()
@@ -63,11 +68,15 @@ class ChatPanelState:
 
     @property
     def read_only(self) -> bool:
-        return (self.hardcore_active and self.hardcore_live) or self.show_hardcore
+        return (self.hardcore_active and self.hardcore_live) or self.show_hardcore or self.show_sandbox_all
+
+    @property
+    def show_sandbox_all(self) -> bool:
+        return self.sandbox_all and not self.show_hardcore
 
     @property
     def show_scoped_sandbox(self) -> bool:
-        return self.hardcore_active and not self.show_hardcore
+        return not self.show_hardcore and (self.hardcore_active or self.sandbox_all)
 
     @property
     def asr_busy(self) -> bool:
@@ -129,7 +138,7 @@ class ChatHardcoreReplyContextLoaded(UiEffect):
 
 @dataclass(frozen=True, slots=True)
 class ChatRefreshHardcore(UiIntent):
-    pass
+    reload: bool = False
 
 
 @dataclass(frozen=True, slots=True)

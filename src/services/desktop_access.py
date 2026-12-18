@@ -1,7 +1,7 @@
 from core.services import services
 from core.state_barrier import StateUnavailable
 from domain.timeline.errors import InvalidTimelineOperation, TimelineNotFound
-from services.unity_sessions import DesktopSandboxScope, UnitySessions
+from services.unity_sessions import DesktopSandboxAllScope, DesktopSandboxScope, UnitySessions
 from services.contracts import GameLinkService
 
 
@@ -22,9 +22,12 @@ def desktop_history_only(sessions: UnitySessions | None = None) -> bool:
 
 def desktop_sandbox_scope_current(scope) -> bool:
     sessions = services().get_optional(UnitySessions)
-    if sessions is None or not isinstance(scope, DesktopSandboxScope):
+    if sessions is None:
         return False
     try:
-        return scope == sessions.desktop_sandbox_scope(scope.character_id)
+        if isinstance(scope, DesktopSandboxAllScope):
+            sessions.assert_desktop_sandbox_all_scope(scope)
+            return True
+        return isinstance(scope, DesktopSandboxScope) and scope == sessions.desktop_sandbox_scope(scope.character_id)
     except (InvalidTimelineOperation, StateUnavailable, TimelineNotFound):
         return False

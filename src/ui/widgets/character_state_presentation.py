@@ -36,7 +36,7 @@ class CharacterStatePanelState:
     saved_source: bool = False
     checkpoint_time: str = ""
     hardcore_source: bool = False
-    hardcore_owner: str = ""
+    requires_character: bool = False
 
 
 @dataclass(frozen=True, slots=True)

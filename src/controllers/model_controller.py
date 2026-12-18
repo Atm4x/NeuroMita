@@ -63,7 +63,7 @@ from services.interim_tool_speech import supports_interim_tool_speech
 from domain.world_character_relations import get_world_context_text
 from domain.conversation_message_ids import ConversationMessageIds
 from domain.timeline.errors import InvalidTimelineOperation, TimelineNotFound
-from services.unity_sessions import DesktopSandboxScope, HardcoreActorMemory, UnitySessions
+from services.unity_sessions import DesktopSandboxAllScope, DesktopSandboxScope, HardcoreActorMemory, UnitySessions
 from domain.working_state import working_state_transition
 from services.conversation_timeline import ConversationTimeline
 from utils.structured_response_parser import (
@@ -965,9 +965,15 @@ class ModelController(GenerationService, ModelStateService):
             messages = []
             unavailable = False
             try:
-                if not sandbox_projection or sessions is None or not character_id:
+                if not sandbox_projection or sessions is None:
                     raise StateUnavailable("Sandbox history is not available")
-                scope = sessions.desktop_sandbox_scope(character_id)
+                if character_id:
+                    scope = sessions.desktop_sandbox_scope(character_id)
+                else:
+                    registry = services().get_optional(CharacterRegistry)
+                    if registry is None:
+                        raise StateUnavailable("Sandbox characters are not available")
+                    scope = sessions.desktop_sandbox_all_scope(registry.all_ids())
                 total, page = sessions.desktop_sandbox_history(scope, limit=self.lazy_load_batch_size)
                 messages = self._project_desktop_sandbox_history(page)
                 self._history_sandbox_scope = scope
@@ -1035,7 +1041,9 @@ class ModelController(GenerationService, ModelStateService):
             scope = getattr(self, "_history_sandbox_scope", None)
             sessions = services().get_optional(UnitySessions)
             if self._is_desktop_sandbox_history(history_guard):
-                if scope is None or sessions is None or scope.character_id != requested_character_id:
+                matching_scope = (not requested_character_id if isinstance(scope, DesktopSandboxAllScope)
+                                  else scope is not None and scope.character_id == requested_character_id)
+                if sessions is None or not matching_scope:
                     return
                 try:
                     _, page = sessions.desktop_sandbox_history(

@@ -202,6 +202,21 @@ class TimelineHistoryQueries:
             return ()
         return self._query(branch_id, character_id, None, lambda projection: projection.page(limit, offset))
 
+    def combined_page(self, branch_id: str, character_ids: tuple[str, ...], *, through: int,
+                      limit: int, offset: int = 0) -> tuple[int, tuple[dict, ...]]:
+        if limit <= 0 or offset < 0:
+            return 0, ()
+        records = {}
+        for character_id in character_ids:
+            visible = self._query(branch_id, character_id, through, CharacterMessageProjection.visible_records)
+            for record in visible:
+                # The author's projection takes precedence when a shared reply has several views.
+                if record.event_id not in records or record.speaker == character_id:
+                    records[record.event_id] = record
+        ordered = sorted(records.values(), key=lambda record: record.sequence)
+        end = max(0, len(ordered) - offset)
+        return len(ordered), tuple(record.document.to_dict() for record in ordered[max(0, end - limit):end])
+
     def page_before(
         self, branch_id: str, character_id: str, *, limit: int, speakers: frozenset[str],
         before_sequence: int | None = None, through: int | None = None,

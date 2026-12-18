@@ -326,10 +326,11 @@ class CharacterStatePanel(QWidget):
     def render(self, state: CharacterStatePanelState) -> None:
         scoped = state.saved_source or state.hardcore_source
         self._source_notice.setVisible(scoped)
-        if state.hardcore_source:
+        if state.requires_character:
+            self._source_notice.setText(_("Выберите Миту, чтобы увидеть её состояние", "Select a Mita to see her state"))
+        elif state.hardcore_source:
             self._source_notice.setText(
                 _("Состояние Миты из Hardcore", "Hardcore Mita state") if state.character_id else
-                _("Выберите Миту, чтобы увидеть её состояние", "Select a Mita to see her state") if not state.hardcore_owner else
                 _("Загрузка состояния…", "Loading state…") if state.loading else
                 _("Состояние этой Миты недоступно", "This Mita's state is unavailable")
             )

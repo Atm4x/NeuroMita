@@ -34,6 +34,14 @@ class DesktopSandboxScope:
     context_epoch: int
 
 
+@dataclass(frozen=True, slots=True)
+class DesktopSandboxAllScope:
+    observed_selection: TimelineSelection
+    branch_id: str
+    character_epochs: tuple[tuple[str, int], ...]
+    through: int
+
+
 class _PinnedDesktopSandbox:
     """The normal conversation runtime can select only this verified branch."""
 
@@ -252,10 +260,37 @@ class UnitySessions:
             yield SessionTimeline(self.runtime.repository, scope.branch_id)
 
     def desktop_sandbox_history(self, scope, *, limit, offset=0):
+        if isinstance(scope, DesktopSandboxAllScope):
+            with self._lock:
+                self.assert_desktop_sandbox_all_scope(scope)
+                return self.runtime.history_queries.combined_page(
+                    scope.branch_id, tuple(cid for cid, _ in scope.character_epochs), through=scope.through,
+                    limit=limit, offset=offset,
+                )
         with self.desktop_sandbox_access(scope):
             queries = self.runtime.history_queries
             return (queries.count(scope.branch_id, scope.character_id),
                     queries.page(scope.branch_id, scope.character_id, limit=limit, offset=offset))
+
+    def desktop_sandbox_all_scope(self, character_ids):
+        with self._lock:
+            if self.store.pending(self.runtime.workspace_name):
+                raise StateUnavailable("Unity transition requires reconciliation")
+            selection = self.runtime.selection
+            branch = self._desktop_sandbox_branch(selection)
+            characters = tuple(sorted({self._identity(cid) for cid in character_ids}))
+            if not characters or any(cid.startswith("hc_actor_") for cid in characters):
+                raise InvalidTimelineOperation("All Mitas requires Sandbox characters")
+            epochs = tuple((cid, self.runtime.repository.context_epoch(branch.branch_id, cid, through=branch.head_sequence))
+                           for cid in characters)
+            return DesktopSandboxAllScope(selection, branch.branch_id, epochs, branch.head_sequence)
+
+    def assert_desktop_sandbox_all_scope(self, scope):
+        current = self.desktop_sandbox_all_scope(cid for cid, _ in scope.character_epochs)
+        if ((scope.observed_selection, scope.branch_id, scope.character_epochs) !=
+                (current.observed_selection, current.branch_id, current.character_epochs)
+                or not 0 <= scope.through <= current.through):
+            raise StateUnavailable("Desktop Sandbox history changed")
 
     def desktop_sandbox_saved_variables(self, scope):
         saved = self._desktop_sandbox_saved_character(scope)

@@ -98,7 +98,7 @@ class CharacterStateViewModel(IntentViewModel[CharacterStatePanelState]):
     def _empty_snapshot(source):
         return CharacterStatePanelState(saved_source=source.sandbox_character_id is not None,
                                         hardcore_source=source.hardcore_owner is not None,
-                                        hardcore_owner=source.hardcore_owner or "")
+                                        requires_character=source.sandbox_character_id == "" or source.hardcore_owner == "")
 
     def _snapshot_from_variables(self, state, character_id, variables):
         if not variables:

@@ -146,6 +146,9 @@ class CharacterMessageProjection:
         return tuple(record.document.to_dict() for record in self._records()
                      if message_ids is None or record.message_id in message_ids)
 
+    def visible_records(self) -> tuple[ProjectedMessage, ...]:
+        return tuple(self._visible.values())
+
     def page_before(self, *, limit: int, before_sequence: int | None, speakers: frozenset[str]) -> tuple[dict, ...]:
         """Bounded oldest-to-newest result by originating event sequence.
 

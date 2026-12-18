@@ -131,6 +131,9 @@ def test_offline_state_inspector_reads_saved_sandbox_variables_only(sessions, mo
         connected = True
         vm.dispatch(SelectCharacterStateSource(True, "Kind", selection))
         assert vm.state.saved_source and vm.state.attitude.value == 72
+        vm.dispatch(SelectCharacterStateSource(True, "", selection))
+        assert vm.state.requires_character and not vm.state.character_id
+        assert not panel._core_card.isVisible()
         ambient.assert_not_called()
     finally:
         panel.close()
@@ -321,6 +324,65 @@ def test_original_history_controller_serves_only_proved_sandbox_rows(sessions, m
     assert model_obj.event_bus.emit.call_args.args[1]["messages"][0]["content"] == "ordinary message"
 
 
+def test_sandbox_all_mitas_pages_by_event_order_without_hardcore_or_duplicates(sessions, monkeypatch):
+    from unittest.mock import Mock
+
+    from controllers import model_controller as model
+    from core.events import Event, Events
+    from managers.history_ui_projector import HistoryUiProjector
+    from services.contracts import CharacterRegistry
+
+    runtime = sessions.runtime
+    conversation = ConversationTimeline(runtime)
+    conversation.record_message({"message_id": "shared", "content": "Shared question"},
+                                ("Kind", "Crazy"), actor_id="Player", player=True)
+    conversation.record_message({"message_id": "kind", "content": "Same words"}, ("Kind",), actor_id="Kind")
+    conversation.record_message({"message_id": "crazy", "content": "Same words"}, ("Crazy",), actor_id="Crazy")
+    registry = SimpleNamespace(all_ids=lambda: ("Kind", "Crazy"))
+    bindings = {UnitySessions: sessions, ConversationTimeline: conversation, CharacterRegistry: registry}
+    monkeypatch.setattr(model, "services", lambda: SimpleNamespace(get_optional=bindings.get))
+    controller = object.__new__(model.ModelController)
+    controller.ui_projector = HistoryUiProjector()
+    controller.event_bus = Mock()
+    controller.lazy_load_batch_size = 2
+    guard = (123, 1, True)
+
+    def request_history():
+        controller._on_load_history(Event(Events.Model.LOAD_HISTORY,
+                                         {"character_id": "", "history_guard": guard}))
+        return controller.event_bus.emit.call_args.args[1]
+
+    def ids(result):
+        return [row["message_id"] for row in result["messages"]]
+
+    ordinary = runtime.timeline
+    response = request_history()
+    assert response["total_messages"] == 3 and ids(response) == ["kind", "crazy"]
+    scope = response["desktop_sandbox_scope"]
+    conversation.record_message({"message_id": "new", "content": "Arrived during paging"},
+                                ("Kind",), actor_id="Kind")
+    _, pinned_page = sessions.desktop_sandbox_history(scope, limit=2, offset=2)
+    assert [row["message_id"] for row in pinned_page] == ["shared"]
+    run = hardcore(sessions)
+    transition(sessions, run)
+    conversation.record_message({"message_id": "private", "content": "Hardcore only"},
+                                ("Kind", "Crazy"), actor_id="Player", player=True)
+    with pytest.raises(StateUnavailable):
+        sessions.desktop_sandbox_history(scope, limit=2)
+
+    response = request_history()
+    assert response["total_messages"] == 4 and ids(response) == ["crazy", "new"]
+    scope = response["desktop_sandbox_scope"]
+    assert scope.branch_id == ordinary.branch_id
+    with pytest.raises(StateUnavailable):
+        sessions.desktop_sandbox_runtime(scope, desktop_write=True)
+    controller._on_load_more_history(Event(Events.Model.LOAD_MORE_HISTORY,
+                                          {"character_id": "", "history_guard": guard}))
+    older = controller.event_bus.emit.call_args.args[1]
+    assert ids(older) == ["shared", "kind"] and older["loaded_offset"] == 4
+    assert runtime.selection.branch_id == run.branch_id
+
+
 def test_hardcore_blocks_submission_and_stale_sandbox_history(monkeypatch, sessions):
     from ui.windows.app_window_base import AppWindowBase
     from ui.widgets.chat_panel_presentation import ChatPanelState
@@ -506,13 +568,24 @@ def test_late_scoped_result_cannot_change_the_current_desktop_view():
     from unittest.mock import Mock
     from ui.windows.app_window_base import AppWindowBase
 
-    view = SimpleNamespace(_desktop_sandbox_pending=None, load_chat_history=Mock(), _ambient_chat_events_allowed=Mock())
+    view = SimpleNamespace(_chat_panel_view=None, _desktop_sandbox_pending=None,
+                           load_chat_history=Mock(), _ambient_chat_events_allowed=Mock())
     AppWindowBase._on_history_messages_committed(view, {
         "desktop_chat_guard": (123, 5, True), "desktop_request_id": "req1",
         "desktop_input": "same text", "character_id": "Kind",
     })
     view._ambient_chat_events_allowed.assert_not_called()
     view.load_chat_history.assert_not_called()
+
+
+def test_clear_chat_display_never_calls_shell_commands():
+    from unittest.mock import Mock
+    from ui.windows.app_window_base import AppWindowBase
+
+    view = SimpleNamespace(render_chat_cleared=Mock(), _shell_actions=Mock())
+    AppWindowBase.clear_chat_display(view)
+    view.render_chat_cleared.assert_called_once_with()
+    assert not view._shell_actions.mock_calls
 
 def test_hardcore_transcript_callback_is_rejected_after_view_roundtrip(monkeypatch):
     from dataclasses import replace
@@ -559,13 +632,14 @@ def test_offscreen_chat_restores_the_original_editor_after_leaving_hardcore(monk
     run = hardcore(sessions)
     settings = Mock()
     settings.get.side_effect = lambda _, default=None: default
-    characters = SimpleNamespace(all_ids=lambda: ["Kind", "Crazy"], current_id=lambda: "Kind")
+    current = "Kind"
+    characters = SimpleNamespace(all_ids=lambda: ["Kind", "Crazy"], current_id=lambda: current)
     connected = True
     link = SimpleNamespace(is_connected=lambda: connected)
     binding = SimpleNamespace(get_optional=lambda cls: {
         UnitySessions: sessions, CharacterRegistry: characters, GameLinkService: link,
     }.get(cls))
-    monkeypatch.setattr(panel_vm, "use", lambda *_: settings)
+    monkeypatch.setattr(panel_vm, "use", lambda cls: characters if cls is CharacterRegistry else settings)
     monkeypatch.setattr(panel_vm, "services", lambda: binding)
     monkeypatch.setattr(desktop_access, "services", lambda: binding)
     model = panel_vm.ChatPanelViewModel(host=None, backend_ready=lambda: True)
@@ -581,6 +655,10 @@ def test_offscreen_chat_restores_the_original_editor_after_leaving_hardcore(monk
         panel.user_entry.setPlainText("existing draft")
         panel._staged_images.append(b"existing draft attachment")
         transition(sessions, run)
+        actor = sessions.bind_actor_memory(run.branch.session_id, run.branch_id, "clear-test", "Kind")
+        ConversationTimeline(sessions.runtime).record_message(
+            {"message_id": "hardcore-reply", "content": "Keep this reply"}, (), actor_id=actor.owner_id,
+        )
         model._refresh_hardcore_view()
         assert panel.read_only and panel._hardcore_chat.isVisible()
         assert panel._sandbox_mode.isVisible() and panel._hardcore_mode.isChecked()
@@ -589,19 +667,28 @@ def test_offscreen_chat_restores_the_original_editor_after_leaving_hardcore(monk
         panel._on_send_button_clicked()
         assert panel.staged_images_snapshot()
         calls.send_message.assert_not_called()
+        assert panel._clear_button.isVisible() and panel._hardcore_chat.message_count() == 1
+        panel._clear_button.click()
+        assert panel._hardcore_chat.message_count() == 0
+        model._refresh_hardcore_view()
+        assert panel._hardcore_chat.message_count() == 0
+        assert sessions.runtime.history_queries.count(run.branch_id, actor.owner_id) == 1
+        calls.clear_chat.assert_not_called()
+        panel._refresh_history()
+        assert panel._hardcore_chat.message_count() == 1
 
         panel._sandbox_mode.click()
         assert panel.chat_window.isVisible() and panel._hardcore_chat.isHidden()
-        assert panel.read_only and panel._composer.isHidden() and panel._clear_button.isHidden()
+        assert panel.read_only and panel._composer.isHidden() and panel._clear_button.isVisible()
         assert panel._hardcore_perspective.isVisible()
-        panel._hardcore_perspective.setCurrentIndex(1)
+        panel._hardcore_perspective.setCurrentIndex(panel._hardcore_perspective.findData("Crazy"))
         assert model.state.sandbox_history_character == "Crazy"
         assert characters.current_id() == "Kind"
         panel._on_send_button_clicked()
-        panel._clear_sandbox_chat()
+        panel._clear_button.click()
         assert sessions.runtime.selection.branch_id == run.branch_id
         calls.send_message.assert_not_called()
-        calls.clear_chat.assert_not_called()
+        calls.clear_chat.assert_called_once()
         assert calls.enter_sandbox_view.call_count == 2
 
         authoritative = sessions.runtime.selection
@@ -646,6 +733,21 @@ def test_offscreen_chat_restores_the_original_editor_after_leaving_hardcore(monk
         panel.send_button.click()
         calls.send_message.assert_called_once()
         assert calls.enter_sandbox_view.call_count == 5
+
+        calls.send_message.reset_mock()
+        panel._hardcore_perspective.setCurrentIndex(panel._hardcore_perspective.findData(""))
+        assert model.state.show_sandbox_all and panel.read_only and panel._composer.isHidden()
+        assert panel._clear_button.isVisible()
+        assert current == "Kind" and sessions.runtime.selection.branch_id == regular.branch_id
+        panel._on_send_button_clicked()
+        calls.send_message.assert_not_called()
+        panel._hardcore_perspective.setCurrentIndex(panel._hardcore_perspective.findData("Crazy"))
+        assert model.state.show_sandbox_all and not model.state.can_submit
+        current = "Crazy"
+        model.refresh()
+        assert not panel.read_only and panel._composer.isVisible()
+        assert model.state.character_id == "Crazy"
+        assert panel.user_entry.toPlainText() == "existing draft"
     finally:
         model.close()
         panel.close()

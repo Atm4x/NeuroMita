@@ -729,6 +729,7 @@ class AppWindowBase(QMainWindow):
             response_character_id=response_character_id,
             current_character_id=current_character_id,
             history_messages=messages,
+            replay_live=not (payload.get("sandbox_scoped") and not response_character_id),
         )
 
         if not plan.accepted:
@@ -1109,7 +1110,7 @@ class AppWindowBase(QMainWindow):
         self._chat_render_context.set_font_size(font_size)
 
     def clear_chat_display(self):
-        return self._shell_actions.clear_chat()
+        self.render_chat_cleared()
 
     def render_chat_cleared(self, *, reset_presentation: bool = True) -> None:
         chat_window = getattr(self, "chat_window", None)
@@ -1194,10 +1195,13 @@ class AppWindowBase(QMainWindow):
     @property
     def chat_scoped_sandbox_visible(self) -> bool:
         guard = self.chat_history_guard
-        return bool(guard and guard[2] and self._shell_actions.desktop_hardcore_selected())
+        return bool(guard and guard[2] and (self._shell_actions.desktop_hardcore_selected()
+                                           or self._chat_panel_view.show_sandbox_all))
 
     def _history_character_id(self) -> str:
         if self.chat_scoped_sandbox_visible:
+            if self._chat_panel_view.show_sandbox_all:
+                return ""
             selected = self._chat_panel_view.sandbox_history_character
             if selected:
                 return selected
@@ -2010,6 +2014,10 @@ class AppWindowBase(QMainWindow):
 
     def _on_history_messages_committed(self, data: dict) -> None:
         payload = data if isinstance(data, dict) else {}
+        if (self._chat_panel_view is not None and self._chat_panel_view.show_sandbox_all
+                and (payload.get("desktop_chat_guard") is not None or not self._shell_actions.desktop_hardcore_selected())):
+            self.load_chat_history()
+            return
         if payload.get("desktop_chat_guard") is not None:
             pending = self._desktop_sandbox_pending
             if not pending or pending[:2] != (payload["desktop_chat_guard"], payload.get("desktop_request_id")):

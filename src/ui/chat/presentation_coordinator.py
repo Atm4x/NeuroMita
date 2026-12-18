@@ -549,6 +549,7 @@ class ChatPresentationCoordinator:
         response_character_id: str,
         current_character_id: str,
         history_messages: Iterable[dict],
+        replay_live: bool = True,
     ) -> HistoryProjectionPlan:
         ticket = self._active_history_load
         if ticket is None or ticket.request_id != str(request_id or ""):
@@ -560,6 +561,10 @@ class ChatPresentationCoordinator:
         if ticket_key and response_key and ticket_key != response_key:
             self._active_history_load = None
             return HistoryProjectionPlan(False, reason="response_character_mismatch")
+
+        if not replay_live:
+            self._active_history_load = None
+            return HistoryProjectionPlan(True)
 
         projection_key = response_key or ticket_key
         if current_key and projection_key and current_key != projection_key:

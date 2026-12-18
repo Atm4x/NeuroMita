@@ -49,6 +49,7 @@ from ui.widgets.chat_panel_presentation import (
     ChatStageImageRequested,
     ChatStagedCleared,
     hardcore_perspective_items,
+    sandbox_perspective_items,
 )
 from ui.widgets.image_preview_widget import ImagePreviewBar
 from ui.widgets.mita_status_widget import MitaStatusWidget
@@ -120,6 +121,10 @@ class ChatPanel(QWidget):
         return self._state.sandbox_history_character
 
     @property
+    def show_sandbox_all(self) -> bool:
+        return self._state.show_sandbox_all
+
+    @property
     def history_guard(self) -> tuple:
         return (id(self), self._state.mode_revision, self._state.show_scoped_sandbox)
 
@@ -154,15 +159,19 @@ class ChatPanel(QWidget):
             self._sandbox_mode.setChecked(not show_hardcore)
             self._hardcore_mode.setChecked(show_hardcore)
             self._history_button.setVisible(not state.read_only and not state.show_scoped_sandbox)
-            self._clear_button.setVisible(not state.read_only)
             self._composer.setVisible(not read_only)
             self.chat_window.setVisible(not show_hardcore)
             self._hardcore_chat.setVisible(show_hardcore)
             self._hardcore_perspective.setVisible(
                 bool(state.hardcore_roster) if show_hardcore else
-                state.show_scoped_sandbox and bool(state.sandbox_history_characters)
+                bool(state.sandbox_history_characters)
             )
             self._read_only_notice.setVisible(read_only)
+            self._read_only_notice.setText(
+                _("Выберите Миту, чтобы отправить сообщение.", "Select a Mita to send a message.")
+                if state.show_sandbox_all and not (state.hardcore_active and state.hardcore_live)
+                else _("Только чтение.", "Read-only.")
+            )
             self._hardcore_chat.set_jump_to_latest(
                 self._show_latest_hardcore if show_hardcore and state.hardcore_cursor is not None else None
             )
@@ -183,6 +192,7 @@ class ChatPanel(QWidget):
                     _("История", "History") if read_only else state.sandbox_history_character
                 )
                 self._conversation_source_label.hide()
+            if not show_hardcore:
                 self._render_sandbox_perspectives(state)
         self.composer_warning_label.setText(
             state.warning
@@ -218,18 +228,21 @@ class ChatPanel(QWidget):
     def _render_sandbox_perspectives(self, state: ChatPanelState) -> None:
         selector = self._hardcore_perspective
         characters = state.sandbox_history_characters
+        current = "" if state.show_sandbox_all else (
+            state.sandbox_history_character if state.show_scoped_sandbox else state.character_id
+        )
         key = ("sandbox", characters)
         if key != self._shown_hardcore_roster:
             self._shown_hardcore_roster = key
-            selector.set_items([(cid, cid, cid) for cid in characters], current=state.sandbox_history_character)
+            selector.set_items(sandbox_perspective_items(characters), current=current)
         else:
-            selector.set_current_value(state.sandbox_history_character)
+            selector.set_current_value(current)
 
     def _select_hardcore_perspective(self, _index: int) -> None:
         value = str(self._hardcore_perspective.current_value() or "")
         if self._state.show_hardcore:
             self._view_model.dispatch(ChatHardcorePerspectiveSelected(value))
-        elif self._state.show_scoped_sandbox:
+        else:
             self._view_model.dispatch(ChatSandboxPerspectiveSelected(value))
 
     def _show_latest_hardcore(self) -> None:
@@ -237,7 +250,7 @@ class ChatPanel(QWidget):
 
     def _request_older_at_top(self, position: int) -> bool:
         state = self._state
-        if (not state.show_hardcore or not state.hardcore_transcript or state.hardcore_loading_older
+        if (not state.show_hardcore or not self._shown_hardcore_rows or state.hardcore_loading_older
                 or state.hardcore_older is None or position > 36):
             return False
         key = (state.mode_revision, state.hardcore_navigation_revision, state.hardcore_older)
@@ -270,7 +283,6 @@ class ChatPanel(QWidget):
 
     def _render_hardcore_messages(self, state: ChatPanelState) -> None:
         chat = self._hardcore_chat
-        messages = state.hardcore_transcript
         presentation = (
             state.chat_font_size, state.chat_max_bubble_width, state.show_chat_timestamps,
             str(_("Вы", "You")),
@@ -279,6 +291,9 @@ class ChatPanel(QWidget):
         scope = (state.mode_revision, state.hardcore_owner, state.hardcore_projection_id)
         scope_changed = self._hardcore_scroll_scope != scope
         self._hardcore_scroll_scope = scope
+        if scope_changed:
+            self._hardcore_cleared_through = 0
+        messages = tuple(row for row in state.hardcore_transcript if row.sequence > self._hardcore_cleared_through)
         restyle = scope_changed or self._hardcore_presentation != presentation
         if messages == old and not restyle:
             return
@@ -711,21 +726,29 @@ class ChatPanel(QWidget):
         clear_button = QPushButton()
         self._clear_button = clear_button
         tr_set(clear_button, "Очистить", "Clear", "setText")
-        tr_set(clear_button, "Очистить чат", "Clear chat", "setToolTip")
+        tr_set(clear_button, "Убрать сообщения с экрана", "Clear messages from the screen", "setToolTip")
         clear_button.setObjectName("ChatStripGhostButton")
         clear_button.setIcon(qta.icon("fa6s.trash", color="#ffd2ec"))
         clear_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        clear_button.clicked.connect(self._clear_sandbox_chat)
+        clear_button.clicked.connect(self._clear_chat_display)
         layout.addWidget(clear_button, 0, Qt.AlignmentFlag.AlignVCenter)
         return strip
 
-    def _clear_sandbox_chat(self) -> None:
-        if not self.read_only:
+    def _clear_chat_display(self) -> None:
+        if not self.show_hardcore:
             self._actions.clear_chat()
+            return
+        if self._state.hardcore_transcript:
+            self._hardcore_cleared_through = self._state.hardcore_transcript[-1].sequence
+            self._render_hardcore_messages(self._state)
 
     def _refresh_history(self) -> None:
         if self.show_hardcore:
-            self._view_model.dispatch(ChatRefreshHardcore())
+            cleared = bool(self._hardcore_cleared_through)
+            self._view_model.dispatch(ChatRefreshHardcore(reload=cleared))
+            if cleared:
+                self._hardcore_cleared_through = 0
+                self._render_hardcore_messages(self._state)
         else:
             self._actions.reload_history()
 
@@ -894,6 +917,7 @@ class ChatPanel(QWidget):
         self._hardcore_chat = ChatWidget(max_messages=2 * HARDCORE_CHAT_PAGE_SIZE)
         self._hardcore_chat.setObjectName("ChatHardcoreConversation")
         self._shown_hardcore_rows = ()
+        self._hardcore_cleared_through = 0
         self._hardcore_presentation = None
         self._hardcore_scroll_scope = None
         self._last_older_request = None

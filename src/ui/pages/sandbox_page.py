@@ -42,7 +42,10 @@ from ui.pages.sandbox_presentation import (
     SandboxState,
 )
 from ui.widgets.chat_panel import ChatPanel
-from ui.widgets.chat_panel_presentation import ChatHardcorePerspectiveSelected, ChatSandboxPerspectiveSelected, hardcore_perspective_items
+from ui.widgets.chat_panel_presentation import (
+    ChatHardcorePerspectiveSelected, ChatSandboxPerspectiveSelected, hardcore_perspective_items,
+    sandbox_perspective_items,
+)
 from ui.widgets.character_state_panel import CharacterStatePanel
 from ui.widgets.character_state_presentation import SelectCharacterStateSource
 from ui.widgets.tr_combobox import TRQComboBox
@@ -752,7 +755,9 @@ class SandboxPage(QWidget):
             self._refresh_debug_summary()
 
     def _render_chat_access(self, state) -> None:
-        scoped_character = state.sandbox_history_character if state.show_scoped_sandbox else None
+        scoped_character = "" if state.show_sandbox_all else (
+            state.sandbox_history_character if state.show_scoped_sandbox else None
+        )
         hardcore_owner = state.hardcore_owner if state.show_hardcore else None
         template = dict(state.hardcore_roster).get(hardcore_owner, "") if state.show_hardcore else scoped_character
         source = (state.read_only, scoped_character, state.session_selection,
@@ -845,7 +850,8 @@ class SandboxPage(QWidget):
             self._refresh_character_avatar()
             return
         if chat.show_scoped_sandbox:
-            combo.set_data_items(chat.sandbox_history_characters, current=chat.sandbox_history_character)
+            combo.set_items(sandbox_perspective_items(chat.sandbox_history_characters),
+                            current="" if chat.show_sandbox_all else chat.sandbox_history_character)
             self._refresh_character_avatar()
             return
         combo.blockSignals(True)
@@ -1236,6 +1242,8 @@ class SandboxPage(QWidget):
         chat = self._chat_panel_view_model.state
         if chat.show_hardcore:
             char_id = dict(chat.hardcore_roster).get(chat.hardcore_owner, "")
+        elif chat.show_sandbox_all:
+            char_id = ""
         if not char_id or char_id == "...":
             self._character_avatar_label.clear()
             return
@@ -1317,11 +1325,10 @@ class SandboxPage(QWidget):
             owner = str(self._chat_character_combobox.current_value() or "")
             self._chat_panel_view_model.dispatch(ChatHardcorePerspectiveSelected(owner))
             return
-        if not character_id:
-            return
-
         if chat.show_scoped_sandbox:
             self._chat_panel_view_model.dispatch(ChatSandboxPerspectiveSelected(character_id))
+            return
+        if not character_id:
             return
 
         self._view_model.dispatch(SandboxCharacterSelected(character_id))
@@ -1946,8 +1953,7 @@ class SandboxPage(QWidget):
         char_combo = _session_combo(
             "chat_character_combobox",
             tooltip=_("Выбрать персонажа", "Select character"),
-            change_slot=self._on_chat_character_changed,
-            by_text=True,
+            change_slot=lambda _: self._on_chat_character_changed(self._chat_character_combobox.current_value()),
         )
         # Кнопка-шестерёнка рядом с выбором персонажа → в настройки персонажа
         # (промпты/пресеты/история). Выбор — тут, конфиг — там (#4).
