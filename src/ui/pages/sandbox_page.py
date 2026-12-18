@@ -29,6 +29,7 @@ from ui.pages.sandbox_presentation import (
     SandboxCharacterSelected,
     SandboxHistoryPerspectiveChanged,
     SandboxClearHistoryRequested,
+    SandboxLastContextRequested,
     SandboxModelSelected,
     SandboxOpenHistory,
     SandboxOpenHistoryRequested,
@@ -37,10 +38,11 @@ from ui.pages.sandbox_presentation import (
     SandboxRefreshVoicePanelsRequested,
     SandboxSettingChanged,
     SandboxShowError,
+    SandboxShowLastContext,
     SandboxState,
 )
 from ui.widgets.chat_panel import ChatPanel
-from ui.widgets.chat_panel_presentation import ChatSandboxPerspectiveSelected
+from ui.widgets.chat_panel_presentation import ChatHardcorePerspectiveSelected, ChatSandboxPerspectiveSelected, hardcore_perspective_items
 from ui.widgets.character_state_panel import CharacterStatePanel
 from ui.widgets.character_state_presentation import SelectCharacterStateSource
 from ui.widgets.tr_combobox import TRQComboBox
@@ -266,7 +268,7 @@ class _SandboxStatusRow(QWidget):
             self._switch.toggled.connect(on_toggle)
         h.addWidget(self._switch, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        gear = self._settings_button = QPushButton()
+        gear = QPushButton()
         gear.setObjectName("SandboxInfoEditBtn")
         gear.setIcon(qta.icon("fa6s.gear", color="#ffd2ec"))
         gear.setFixedSize(26, 26)
@@ -276,10 +278,6 @@ class _SandboxStatusRow(QWidget):
         h.addWidget(gear, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._apply_chip()
-
-    def set_read_only(self, read_only: bool) -> None:
-        self._switch.setVisible(not read_only)
-        self._settings_button.setVisible(not read_only)
 
     # ----- state inputs -----
     def setChecked(self, checked: bool):
@@ -490,7 +488,7 @@ class _GameLinkStatusRow(QWidget):
         self._switch.toggled.connect(lambda checked: on_toggle_active(bool(checked)))
         h.addWidget(self._switch, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        gear = self._settings_button = QPushButton()
+        gear = QPushButton()
         gear.setObjectName("SandboxInfoEditBtn")
         gear.setIcon(qta.icon("fa6s.gear", color="#ffd2ec"))
         gear.setFixedSize(26, 26)
@@ -500,10 +498,6 @@ class _GameLinkStatusRow(QWidget):
         h.addWidget(gear, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._apply()
-
-    def set_read_only(self, read_only: bool) -> None:
-        self._switch.setVisible(not read_only)
-        self._settings_button.setVisible(not read_only)
 
     # ----- state inputs -----
     def setChecked(self, checked: bool):
@@ -672,6 +666,7 @@ class SandboxPage(QWidget):
         self._read_only = False
         self._scoped_sandbox = False
         self._inspector_source = None
+        self._inspector_context_dialog = None
         self._budget_bar = None
         self._budget_value = None
         self._lr_values = {}
@@ -683,10 +678,10 @@ class SandboxPage(QWidget):
 
         self._build_ui()
         self._chat_panel_view_model.state_changed.connect(self._render_chat_access)
-        self._render_chat_access(self._chat_panel_view_model.state)
         self._view_model.state_changed.connect(self.render)
         self._view_model.effect_emitted.connect(self._handle_effect)
         self.destroyed.connect(lambda *_: self._view_model.close())
+        self._render_chat_access(self._chat_panel_view_model.state)
         self.render(self._state)
         self._view_model.dispatch(SandboxActivated())
 
@@ -757,33 +752,60 @@ class SandboxPage(QWidget):
             self._refresh_debug_summary()
 
     def _render_chat_access(self, state) -> None:
-        scoped_character = state.sandbox_history_character if state.show_scoped_sandbox and not state.read_only else None
-        source = (state.read_only, scoped_character, state.session_selection)
+        scoped_character = state.sandbox_history_character if state.show_scoped_sandbox else None
+        hardcore_owner = state.hardcore_owner if state.show_hardcore else None
+        template = dict(state.hardcore_roster).get(hardcore_owner, "") if state.show_hardcore else scoped_character
+        source = (state.read_only, scoped_character, state.session_selection,
+                  hardcore_owner, state.hardcore_projection_id, state.hardcore_roster,
+                  state.sandbox_history_characters if state.show_scoped_sandbox else ())
         if source != self._inspector_source:
+            if self._inspector_context_dialog is not None:
+                self._inspector_context_dialog.reject()
             self._inspector_source = source
-            self._view_model.dispatch(SandboxHistoryPerspectiveChanged(scoped_character))
-            self._character_state_view_model.dispatch(SelectCharacterStateSource(
-                not state.read_only, scoped_character, state.session_selection,
+            self._view_model.dispatch(SandboxHistoryPerspectiveChanged(
+                template, state.read_only, hardcore_owner, state.hardcore_projection_id,
+                state.session_selection, state.hardcore_roster if state.show_hardcore else (),
             ))
+            self._character_state_view_model.dispatch(SelectCharacterStateSource(
+                True, scoped_character, state.session_selection, hardcore_owner, state.hardcore_projection_id,
+            ))
+            self._render_character_selector(self._state)
+            self._refresh_debug_summary()
         if (state.read_only, state.show_scoped_sandbox) == (self._read_only, self._scoped_sandbox):
             return
         self._read_only = state.read_only
         self._scoped_sandbox = state.show_scoped_sandbox
+        self._memory_messages_label.setText(
+            _("Видимых сообщений", "Visible messages") if state.show_hardcore or state.show_scoped_sandbox
+            else _("Сообщений в окне", "Messages in window")
+        )
         for widget in self._sandbox_only_controls:
-            widget.setVisible(not self._read_only)
+            widget.setEnabled(not self._read_only)
         ambient = not (self._read_only or self._scoped_sandbox)
         for widget in self._ambient_only_controls:
-            widget.setVisible(ambient)
-        for row in (self._game_status_row, self._voice_status_row, self._mic_status_row,
-                    self._mic_instant_row, self._rag_status_row):
-            row.set_read_only(self._read_only)
-        self._inspector_tab_buttons["state"].setVisible(not self._read_only)
-        self._rail_tab_buttons["state"].setVisible(not self._read_only)
-        if self._read_only and self._inspector_stack.currentIndex() == self._inspector_tab_indexes["state"]:
-            self._set_inspector_tab("session")
+            widget.setEnabled(ambient)
         self.apply_panel_visibility()
 
     def _handle_effect(self, effect) -> None:
+        if isinstance(effect, SandboxShowLastContext):
+            if self._inspector_context_dialog is not None:
+                return
+            if effect.data is None:
+                QMessageBox.information(self, _("Последний запрос", "Last request"),
+                                        _("Контекст ответа недоступен", "Response context unavailable"))
+                return
+            from ui.dialogs.context_viewer_dialog import ContextViewerDialog
+
+            response_only = not bool(effect.data.get("messages"))
+            dialog = ContextViewerDialog(effect.data, parent=self, response_only=response_only,
+                                         initial_tab="response" if response_only else "request")
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            self._inspector_context_dialog = dialog
+            try:
+                dialog.exec()
+            finally:
+                self._inspector_context_dialog = None
+            return
         if isinstance(effect, SandboxOpenHistory):
             return
         if isinstance(effect, SandboxShowError):
@@ -800,7 +822,7 @@ class SandboxPage(QWidget):
             if item.preset_id == state.current_model_id:
                 value.set_value(item.label)
                 return
-        value.set_value(_("Нет настроенных моделей", "No configured models"))
+        value.set_value(_("Нет настроенных моделей", "No configured models") if state.current_character_id else "—")
 
     def _render_prompt_selector(self, state: SandboxState) -> None:
         value = self._chat_prompt_pack_combobox
@@ -811,11 +833,20 @@ class SandboxPage(QWidget):
         elif state.current_prompt:
             value.set_value(state.current_prompt)
         else:
-            value.set_value(_("Нет наборов", "No sets"))
+            value.set_value(_("Нет наборов", "No sets") if state.current_character_id else "—")
 
     def _render_character_selector(self, state: SandboxState) -> None:
         combo = self._chat_character_combobox
         if combo is None:
+            return
+        chat = self._chat_panel_view_model.state
+        if chat.show_hardcore:
+            combo.set_items(hardcore_perspective_items(chat.hardcore_roster), current=chat.hardcore_owner)
+            self._refresh_character_avatar()
+            return
+        if chat.show_scoped_sandbox:
+            combo.set_data_items(chat.sandbox_history_characters, current=chat.sandbox_history_character)
+            self._refresh_character_avatar()
             return
         combo.blockSignals(True)
         try:
@@ -902,6 +933,11 @@ class SandboxPage(QWidget):
         self._lr_values["status"].setText(status_text)
         self._lr_values["model"].setText(request.model_name or "—")
         self._lr_values["time"].setText(request.finished_at or "—")
+        scoped = self._chat_panel_view_model.state.show_hardcore or self._chat_panel_view_model.state.show_scoped_sandbox
+        self._lr_values["tokens"].setText(
+            (self._fmt_tokens(request.context_tokens) if request.context_tokens else "—")
+            if scoped else self._fmt_tokens(state.budget.used)
+        )
         if request.latency_seconds is None:
             self._lr_values["latency"].setText("—")
         else:
@@ -937,12 +973,9 @@ class SandboxPage(QWidget):
         self._view_model.dispatch(SandboxSettingChanged(str(key), value))
 
     def _open_settings_page(self) -> None:
-        if not self._view_model.history_only():
-            self._page_actions.switch_page("settings")
+        self._page_actions.switch_page("settings")
 
     def _jump_to_settings(self, category: str, subsection=None):
-        if self._view_model.history_only():
-            return
         # Шестерёнка у строки статуса ведёт ИМЕННО в её раздел, даже если подсистема
         # сейчас выключена/скрыта в «Видимых разделах» (фидбэк #14). subsection —
         # вложенная секция (например RAG внутри «Модели»), чтобы попасть сразу к
@@ -988,8 +1021,6 @@ class SandboxPage(QWidget):
         RuntimeFeatureManager observes the same registry and starts or stops the
         corresponding subsystem outside the Qt thread.
         """
-        if self._read_only or self._view_model.history_only():
-            return
         self._view_model.dispatch(SandboxSettingChanged(enable_key, bool(checked)))
         # Optimistic dot feedback; the authoritative refresh arrives through the
         # SettingsViewModel change signal and runtime status notifications.
@@ -1012,8 +1043,6 @@ class SandboxPage(QWidget):
         OFF = заглушить полностью (IGNORE_GAME_REQUESTS + уровень All events, то
         есть глушим ВСЕ внутриигровые события, а не только idle-таймер). Точную
         настройку уровня всё ещё можно поменять шестерёнкой в настройках мода."""
-        if self._read_only or self._view_model.history_only():
-            return
         ignore = not bool(active)
         if ignore:
             self._view_model.dispatch(
@@ -1204,7 +1233,11 @@ class SandboxPage(QWidget):
             return
         combo = self._chat_character_combobox
         char_id = combo.currentText().strip() if combo is not None else ""
+        chat = self._chat_panel_view_model.state
+        if chat.show_hardcore:
+            char_id = dict(chat.hardcore_roster).get(chat.hardcore_owner, "")
         if not char_id or char_id == "...":
+            self._character_avatar_label.clear()
             return
         self._character_avatar_label.setPixmap(self._resolve_avatar_pixmap(char_id, 32))
 
@@ -1279,10 +1312,15 @@ class SandboxPage(QWidget):
 
     def _on_chat_character_changed(self, character_id):
         character_id = str(character_id or "").strip()
-        if not character_id or self._read_only:
+        chat = self._chat_panel_view_model.state
+        if chat.show_hardcore:
+            owner = str(self._chat_character_combobox.current_value() or "")
+            self._chat_panel_view_model.dispatch(ChatHardcorePerspectiveSelected(owner))
+            return
+        if not character_id:
             return
 
-        if self._scoped_sandbox:
+        if chat.show_scoped_sandbox:
             self._chat_panel_view_model.dispatch(ChatSandboxPerspectiveSelected(character_id))
             return
 
@@ -1559,7 +1597,7 @@ class SandboxPage(QWidget):
         if self._inspector_stack is None:
             return
         index = self._inspector_tab_indexes.get(tab_key)
-        if index is None or (self._read_only and tab_key == "state"):
+        if index is None:
             return
         self._inspector_stack.setCurrentIndex(index)
         for key, button in self._inspector_tab_buttons.items():
@@ -1822,7 +1860,6 @@ class SandboxPage(QWidget):
             self._open_settings_page
         )
         actions.addWidget(settings_button)
-        self._sandbox_only_controls.append(settings_button)
 
         home_button = tr_set(QPushButton(), "На главную", "Home")
         home_button.setObjectName("SandboxHeaderPrimaryButton")
@@ -1966,7 +2003,6 @@ class SandboxPage(QWidget):
             "setToolTip",
         )
         status_refresh_btn.clicked.connect(self._refresh_status_panel)
-        self._sandbox_only_controls.append(status_refresh_btn)
         status_strip, status_layout = self._make_strip(
             _("Статус", "Status"), "fa6s.wave-square", header_action=status_refresh_btn
         )
@@ -2141,7 +2177,7 @@ class SandboxPage(QWidget):
         reset_btn.setProperty("danger", True)
         reset_btn.clicked.connect(self._on_reset_character)
         actions_layout.addWidget(reset_btn)
-        self._ambient_only_controls.extend((reset_btn, view_last_btn))
+        self._ambient_only_controls.append(reset_btn)
         layout.addWidget(actions_strip)
         self._panels["actions"] = actions_strip
 
@@ -2161,9 +2197,7 @@ class SandboxPage(QWidget):
             if widget is not None:
                 default = SANDBOX_PANEL_DEFAULTS.get(key, True)
                 widget.setVisible(
-                    (not self._read_only or key == "status")
-                    and (not self._scoped_sandbox or key not in ("capture", "last_request"))
-                    and bool(self._setting(_panel_key(key), default))
+                    bool(self._setting(_panel_key(key), default))
                 )
 
     # --------- Context budget panel -----------
@@ -2270,9 +2304,10 @@ class SandboxPage(QWidget):
         self._refresh_debug_summary()
 
     def _on_view_last_request(self) -> None:
-        """Open the last-request context viewer. Reuses the host view's handler
-        so the SavedMessages fallback lookup stays in one place."""
-        if not self._read_only and not self._scoped_sandbox and not self._view_model.history_only():
+        state = self._chat_panel_view_model.state
+        if state.show_hardcore or state.show_scoped_sandbox:
+            self._view_model.dispatch(SandboxLastContextRequested())
+        elif not self._view_model.history_only():
             self._page_actions.view_last_context()
 
     def _on_reset_character(self) -> None:
@@ -2344,6 +2379,8 @@ class SandboxPage(QWidget):
             row.addWidget(value, 1)
             memory_layout.addLayout(row)
             self._memory_limit_values[stat_key] = value
+            if stat_key == "messages":
+                self._memory_messages_label = label
 
         memory_btn = tr_set(QPushButton(), "Открыть RAG / память", "Open RAG / memory")
         memory_btn.setObjectName("SandboxQuickAction")
@@ -2470,7 +2507,6 @@ class SandboxPage(QWidget):
         refresh_btn.clicked.connect(self._refresh_debug_summary)
         summary_layout.addWidget(refresh_btn)
         layout.addWidget(summary_strip)
-        self._sandbox_only_controls.append(summary_strip)
 
         # ── Диагностика ─────────────────────────────────────────────────────
         diagnostics_strip, diagnostics_layout = self._make_strip(
@@ -2492,7 +2528,6 @@ class SandboxPage(QWidget):
         diagnostics_layout.addWidget(api_btn)
         layout.addWidget(diagnostics_strip)
         self._ambient_only_controls.append(db_btn)
-        self._sandbox_only_controls.append(api_btn)
 
         # ── Параметры отладки (migrated debug panel) ────────────────────────
         debug_panel_strip, debug_panel_layout = self._make_strip(

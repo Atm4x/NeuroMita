@@ -324,14 +324,23 @@ class CharacterStatePanel(QWidget):
         self._view_model.dispatch(RefreshCharacterState(rebuild=rebuild))
 
     def render(self, state: CharacterStatePanelState) -> None:
-        self._source_notice.setVisible(state.saved_source)
-        self._source_notice.setText(
-            _("Состояние из сохранения Sandbox", "Saved Sandbox state") if state.character_id else
-            _("Загрузка сохранённого состояния…", "Loading saved state…") if state.loading else
-            _("Сохранённое состояние Sandbox недоступно", "Saved Sandbox state unavailable")
-        )
+        scoped = state.saved_source or state.hardcore_source
+        self._source_notice.setVisible(scoped)
+        if state.hardcore_source:
+            self._source_notice.setText(
+                _("Состояние Миты из Hardcore", "Hardcore Mita state") if state.character_id else
+                _("Выберите Миту, чтобы увидеть её состояние", "Select a Mita to see her state") if not state.hardcore_owner else
+                _("Загрузка состояния…", "Loading state…") if state.loading else
+                _("Состояние этой Миты недоступно", "This Mita's state is unavailable")
+            )
+        else:
+            self._source_notice.setText(
+                _("Состояние из сохранения Sandbox", "Saved Sandbox state") if state.character_id else
+                _("Загрузка сохранённого состояния…", "Loading saved state…") if state.loading else
+                _("Сохранённое состояние Sandbox недоступно", "Saved Sandbox state unavailable")
+            )
         self._source_notice.setToolTip(state.checkpoint_time)
-        show_cards = not state.saved_source or bool(state.character_id)
+        show_cards = not scoped or bool(state.character_id)
         self._core_card.setVisible(show_cards)
         self._all_card.setVisible(show_cards)
         if not state.character_id:

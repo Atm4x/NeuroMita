@@ -231,6 +231,7 @@ def test_subscription_model_comes_from_account_catalog_even_if_dialog_cancelled(
 
 def test_sandbox_selector_preserves_provider_labels():
     from controllers.gui.sandbox_page_view_model import SandboxPageViewModel
+    from ui.pages.sandbox_presentation import SandboxHistoryPerspectiveChanged
     updates = []
     controller = SimpleNamespace(
         character_snapshot=lambda: (['Crazy', 'Kind'], 'Crazy'),
@@ -241,14 +242,14 @@ def test_sandbox_selector_preserves_provider_labels():
         prompt_snapshot=lambda character: (character, [character + ' pack'], character + ' pack'),
     )
     view_model = SimpleNamespace(_controller=controller, _update=lambda **kwargs: updates.append(kwargs),
-                                 _history_character_id=None, _selector_revision=0,
+                                 _history_perspective=SandboxHistoryPerspectiveChanged(None), _selector_revision=0,
                                  _model_label=SandboxPageViewModel._model_label,
                                  run_coalesced=lambda name, worker, applied, failed: applied(worker()))
     SandboxPageViewModel.refresh_selectors(view_model)
     items = updates[-1]['model_items']
     assert items[0].label == 'ChatGPT'
     assert items[1].label == 'Other'
-    view_model._history_character_id = 'Kind'
+    view_model._history_perspective = SandboxHistoryPerspectiveChanged('Kind')
     SandboxPageViewModel.refresh_selectors(view_model)
     assert updates[-1]['current_character_id'] == 'Kind'
     assert updates[-1]['current_model_id'] == 2

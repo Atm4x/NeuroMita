@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from domain.timeline.models import TimelineSelection
 from ui.mvvm import UiEffect, UiIntent
 
 
@@ -96,6 +97,11 @@ class SandboxCharacterSelected(UiIntent):
 @dataclass(frozen=True, slots=True)
 class SandboxHistoryPerspectiveChanged(UiIntent):
     character_id: str | None
+    read_only: bool = False
+    hardcore_owner: str | None = None
+    hardcore_branch_id: str = ""
+    selection: TimelineSelection | None = None
+    hardcore_roster: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +123,16 @@ class SandboxOpenHistoryRequested(UiIntent):
 @dataclass(frozen=True, slots=True)
 class SandboxRefreshVoicePanelsRequested(UiIntent):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxLastContextRequested(UiIntent):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxShowLastContext(UiEffect):
+    data: dict[str, Any] | None
 
 
 @dataclass(frozen=True, slots=True)

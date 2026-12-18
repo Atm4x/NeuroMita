@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-from collections import Counter
 
 import qtawesome as qta
 
@@ -49,6 +48,7 @@ from ui.widgets.chat_panel_presentation import (
     ChatStageFilesRequested,
     ChatStageImageRequested,
     ChatStagedCleared,
+    hardcore_perspective_items,
 )
 from ui.widgets.image_preview_widget import ImagePreviewBar
 from ui.widgets.mita_status_widget import MitaStatusWidget
@@ -210,14 +210,7 @@ class ChatPanel(QWidget):
         roster = state.hardcore_roster
         key = ("hardcore", roster)
         if key != self._shown_hardcore_roster:
-            counts = Counter(template for _, template in roster)
-            display_number: Counter[str] = Counter()
-            items = [("Все Миты", "All Mitas", "")]
-            for owner_id, template in roster:
-                display_number[template] += 1
-                label = f"{template} · {display_number[template]}" if counts[template] > 1 else template
-                items.append((label, label, owner_id))
-            selector.set_items(items, current=state.hardcore_owner)
+            selector.set_items(hardcore_perspective_items(roster), current=state.hardcore_owner)
             self._shown_hardcore_roster = key
         else:
             selector.set_current_value(state.hardcore_owner)

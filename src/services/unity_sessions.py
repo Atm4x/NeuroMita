@@ -258,6 +258,15 @@ class UnitySessions:
                     queries.page(scope.branch_id, scope.character_id, limit=limit, offset=offset))
 
     def desktop_sandbox_saved_variables(self, scope):
+        saved = self._desktop_sandbox_saved_character(scope)
+        if saved is not None:
+            timestamp, character = saved
+            variables = character.get("variables")
+            if isinstance(variables, dict) and variables:
+                return timestamp, variables
+        return None
+
+    def _desktop_sandbox_saved_character(self, scope):
         with self.desktop_sandbox_access(scope) as timeline:
             checkpoints = self.store.checkpoints(scope.branch_id)
             if not checkpoints:
@@ -268,10 +277,53 @@ class UnitySessions:
             snapshot = event.payload.to_dict().get("snapshot", {})
             store = snapshot.get("participants", {}).get("character_store", {})
             character = store.get("state", {}).get("characters", {}).get(scope.character_id, {})
-            variables = character.get("variables")
-            if not isinstance(variables, dict) or not variables:
-                return None
-            return event.occurred_at, variables
+            return event.occurred_at, character
+
+    def desktop_sandbox_memory_summary(self, scope):
+        with self.desktop_sandbox_access(scope):
+            result = self._desktop_history_summary(scope.branch_id, scope.character_id)
+            saved = self._desktop_sandbox_saved_character(scope)
+            memories = saved[1].get("memories") if saved else None
+            if isinstance(memories, list):
+                result.update(
+                    memories_active=sum(not row.get("is_deleted") and not row.get("is_forgotten") for row in memories),
+                    memories_forgotten=sum(not row.get("is_deleted") and bool(row.get("is_forgotten")) for row in memories),
+                )
+            return result
+
+    def _desktop_history_summary(self, branch_id, owner_id):
+        queries = self.runtime.history_queries
+        latest = queries.page(branch_id, owner_id, limit=1)
+        return {"history_active": queries.count(branch_id, owner_id),
+                "last_activity": latest[-1].get("time", "") if latest else ""}
+
+    def desktop_sandbox_last_reply(self, scope, *, include_context=False):
+        with self.desktop_sandbox_access(scope):
+            queries = self.runtime.history_queries
+            offset = 0
+            while page := queries.page(scope.branch_id, scope.character_id, limit=50, offset=offset):
+                reply = next((row for row in reversed(page) if row.get("role") == "assistant"), None)
+                if reply is not None:
+                    return self._desktop_reply_metadata(reply, include_context=include_context)
+                offset += len(page)
+            return None
+
+    @staticmethod
+    def _desktop_reply_metadata(reply, *, include_context=False):
+        result = {"time": reply.get("time", ""), "status": "success"}
+        snapshot_id = reply.get("context_snapshot_id")
+        path = request_context_snapshot_path(snapshot_id)
+        if path is not None:
+            try:
+                snapshot = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return result
+            if (isinstance(snapshot, dict) and snapshot.get("context_snapshot_id") == snapshot_id
+                    and snapshot.get("hardcore_scope") is None):
+                result.update(model=str(snapshot.get("model") or ""), token_usage=snapshot.get("token_usage"))
+                if include_context:
+                    result["context"] = snapshot
+        return result
 
     def _settle_admission(self):
         with self.runtime.state.bind(self.runtime.state.current_ticket()), self.runtime.state.exclusive():
@@ -555,6 +607,58 @@ class UnitySessions:
             HardcoreActorMemory(branch.session_id, branch.branch_id, actor, template, epoch).owner_id: template
             for actor, template, epoch in self.store.actor_memory_view(branch.session_id)
         }
+
+    def desktop_hardcore_actor_scope(self, branch_id, owner_id):
+        with self._lock:
+            _, branch = self._desktop_hardcore_branch(transcript=True)
+            if (not branch or branch.branch_id != branch_id or not owner_id
+                    or self.store.pending(self.runtime.workspace_name)):
+                return None
+            for actor, template, epoch in self.store.actor_memory_view(branch.session_id):
+                scope = HardcoreActorMemory(branch.session_id, branch.branch_id, actor, template, epoch)
+                if scope.owner_id == owner_id:
+                    return scope
+            return None
+
+    def desktop_hardcore_actor_variables(self, scope):
+        with self._lock:
+            if scope != self.desktop_hardcore_actor_scope(scope.branch_id, scope.owner_id):
+                raise StateUnavailable("The Hardcore actor is no longer visible")
+            return self.store.actor_variables(scope)
+
+    def desktop_hardcore_memory_summary(self, branch_id, owner_id):
+        with self._lock:
+            scope = self.desktop_hardcore_actor_scope(branch_id, owner_id)
+            if scope is None:
+                return None
+            result = self._desktop_history_summary(branch_id, owner_id)
+            result.update(self.store.actor_memory_counts(scope))
+            return result
+
+    def desktop_hardcore_last_reply(self, branch_id, owner_id, *, include_context=False):
+        with self._lock:
+            _, branch = self._desktop_hardcore_branch(transcript=True)
+            if branch is None or branch.branch_id != branch_id or self.store.pending(self.runtime.workspace_name):
+                return None
+            owners = self._desktop_hardcore_owners(branch)
+            if owner_id and owner_id not in owners:
+                return None
+            replies = []
+            for owner in (owner_id,) if owner_id else owners:
+                rows = self.runtime.history_queries.page_before(
+                    branch.branch_id, owner, through=branch.head_sequence, limit=1, speakers=frozenset((owner,)),
+                )
+                replies.extend((row, owner) for row in rows if row.get("role") == "assistant")
+            if not replies:
+                return None
+            reply, owner = max(replies, key=lambda item: item[0]["timeline_sequence"])
+            ref = HardcoreReplyRef(branch.session_id, branch.branch_id, owner, reply["timeline_event_id"])
+            details = self.desktop_hardcore_reply_details(ref, transcript=True, actor_owner=owner_id) or {}
+            result = {"time": reply.get("time", ""), "status": "success",
+                      "model": str(details.get("model") or ""), "token_usage": details.get("token_usage")}
+            if include_context and details:
+                result.update(context=details, reply_ref=ref)
+            return result
 
     def desktop_hardcore_revision_current(self, revision, *, transcript=False):
         """Check the asynchronous GUI page against the current branch and actor epochs."""

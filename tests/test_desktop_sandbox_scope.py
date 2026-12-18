@@ -130,10 +130,50 @@ def test_offline_state_inspector_reads_saved_sandbox_variables_only(sessions, mo
         assert panel._source_notice.isVisible() and not panel._core_card.isVisible()
         connected = True
         vm.dispatch(SelectCharacterStateSource(True, "Kind", selection))
-        assert vm.state.saved_source and not vm.state.character_id
+        assert vm.state.saved_source and vm.state.attitude.value == 72
         ambient.assert_not_called()
     finally:
         panel.close()
+        vm.close()
+
+
+def test_state_inspector_reads_exact_hardcore_actor_epoch(sessions, monkeypatch, qt_app, tmp_path):
+    from unittest.mock import Mock
+    from controllers.gui import character_state_view_model as state_vm
+    from services import desktop_access
+    from ui.widgets.character_state_presentation import SelectCharacterStateSource
+
+    run = hardcore(sessions)
+    transition(sessions, run)
+    first = sessions.bind_actor_memory(run.branch.session_id, run.branch_id, "first", "Kind")
+    second = sessions.bind_actor_memory(run.branch.session_id, run.branch_id, "second", "Kind")
+    with sqlite3.connect(tmp_path / "timeline.sqlite") as connection:
+        connection.execute("CREATE TABLE variables (character_id TEXT, key TEXT, value TEXT)")
+        connection.executemany("INSERT INTO variables VALUES (?, 'attitude', ?)",
+                               [(first.owner_id, "12"), (second.owner_id, "81"), ("Kind", "99")])
+        connection.execute("CREATE TABLE memories (character_id TEXT, is_deleted INTEGER, is_forgotten INTEGER)")
+        connection.executemany("INSERT INTO memories VALUES (?, 0, ?)", [(first.owner_id, 0), (second.owner_id, 1)])
+    binding = SimpleNamespace(get_optional=lambda cls: sessions if cls is UnitySessions else None)
+    monkeypatch.setattr(desktop_access, "services", lambda: binding)
+    monkeypatch.setattr(state_vm, "services", lambda: binding)
+    ambient = Mock(side_effect=AssertionError("Ambient character must not be loaded"))
+    vm = state_vm.CharacterStateViewModel(current_character=ambient)
+    vm.run_coalesced = lambda _, worker, apply, error: apply(worker())
+    try:
+        selection = sessions.runtime.selection
+        for actor, expected in ((first, 12), (second, 81)):
+            vm.dispatch(SelectCharacterStateSource(True, None, selection, actor.owner_id, run.branch_id))
+            assert vm.state.hardcore_source and vm.state.character_id == actor.owner_id
+            assert vm.state.attitude.value == expected
+        assert sessions.desktop_hardcore_memory_summary(run.branch_id, first.owner_id)["memories_active"] == 1
+        assert sessions.desktop_hardcore_memory_summary(run.branch_id, second.owner_id)["memories_forgotten"] == 1
+        vm.dispatch(SelectCharacterStateSource(True, None, selection, "", run.branch_id))
+        assert vm.state.hardcore_source and not vm.state.character_id
+        vm.dispatch(SelectCharacterStateSource(True, None, selection, first.owner_id, "wrong-branch"))
+        assert not vm.state.character_id
+        ambient.assert_not_called()
+        assert sessions.runtime.selection == selection
+    finally:
         vm.close()
 
 
@@ -238,6 +278,7 @@ def test_original_history_controller_serves_only_proved_sandbox_rows(sessions, m
 
     from controllers import model_controller as model
     from core.events import Event, Events
+    from managers.history_ui_projector import HistoryUiProjector
     from services.unity_sessions import UnitySessions
 
     runtime = sessions.runtime
@@ -247,13 +288,16 @@ def test_original_history_controller_serves_only_proved_sandbox_rows(sessions, m
     run = hardcore(sessions)
     transition(sessions, run)
     publish(runtime, "never project this Hardcore marker")
-    registry = SimpleNamespace(get_optional=lambda kind: sessions if kind is UnitySessions else None)
+    conversation = ConversationTimeline(runtime)
+    registry = SimpleNamespace(get_optional=lambda kind: {
+        UnitySessions: sessions, ConversationTimeline: conversation,
+    }.get(kind))
     monkeypatch.setattr(model, "services", lambda: registry)
 
     model_obj = object.__new__(model.ModelController)
     model_obj._get_character_ref = lambda _: SimpleNamespace(char_id="Kind")
     model_obj.event_bus = Mock()
-    model_obj.ui_projector = SimpleNamespace(project_for_ui=list)
+    model_obj.ui_projector = HistoryUiProjector()
     model_obj.lazy_load_batch_size = 1
     old_guard = (123, 1, True)
     guard = (123, 3, True)
@@ -649,7 +693,9 @@ def test_hardcore_workspace_keeps_history_and_diagnostics_with_read_only_handler
     )
     backend_actions = Mock()
     backend_vm = SimpleNamespace(_controller=backend_actions, state=sandbox_vm.state,
-                                 history_only=desktop_access.desktop_history_only)
+                                 history_only=desktop_access.desktop_history_only,
+                                 _SESSION_TECHNICAL_SETTINGS=SandboxPageViewModel._SESSION_TECHNICAL_SETTINGS,
+                                 _set_setting=Mock())
     try:
         page.show()
         qt_app.processEvents()
@@ -661,10 +707,13 @@ def test_hardcore_workspace_keeps_history_and_diagnostics_with_read_only_handler
         for intent in (
             SandboxCharacterSelected("Crazy"), SandboxClearHistoryRequested("Kind"),
             SandboxModelSelected(1), SandboxOpenHistoryRequested("Kind"),
-            SandboxPromptSelected("other"), SandboxSettingChanged("RAG_ENABLED", False),
+            SandboxPromptSelected("other"), SandboxSettingChanged("CHARACTER", "Crazy"),
         ):
             SandboxPageViewModel.dispatch(backend_vm, intent)
         assert not backend_actions.mock_calls
+        backend_vm._set_setting.assert_not_called()
+        SandboxPageViewModel.dispatch(backend_vm, SandboxSettingChanged("RAG_ENABLED", False))
+        backend_vm._set_setting.assert_called_once_with("RAG_ENABLED", False)
 
         chat_vm.state = replace(
             chat_vm.state, hardcore_active=True, mode_revision=1,
@@ -674,10 +723,11 @@ def test_hardcore_workspace_keeps_history_and_diagnostics_with_read_only_handler
         )
         chat_vm.state_changed.emit(chat_vm.state)
         assert page._chat_panel._hardcore_perspective.isVisible()
-        assert not page.chat_character_combobox.isVisible()
-        assert not page._inspector_tab_buttons["state"].isVisible()
-        assert page._inspector_tab_buttons["session"].isChecked()
-        assert page._game_status_row.isVisible() and page._game_status_row._switch.isHidden()
+        assert page._inspector_tab_buttons["state"].isVisible()
+        assert page._inspector_tab_buttons["state"].isChecked()
+        page._set_inspector_tab("session")
+        assert page.chat_character_combobox.isVisible()
+        assert page._game_status_row.isVisible() and page._game_status_row._switch.isVisible()
 
         chat_vm.state = replace(
             chat_vm.state, hardcore_selected=False, mode_revision=2,
@@ -687,13 +737,17 @@ def test_hardcore_workspace_keeps_history_and_diagnostics_with_read_only_handler
         assert page._chat_panel.chat_window.isVisible()
         assert page._chat_panel._composer.isHidden()
         assert page._chat_panel._hardcore_perspective.isVisible()
-        assert not page.chat_character_combobox.isVisible()
-        assert page._game_status_row._switch.isHidden()
+        assert page.chat_character_combobox.isVisible()
+        assert page._game_status_row._switch.isVisible()
 
         sandbox_vm.dispatch.reset_mock()
         page._on_reset_character()
-        page._on_game_mute_toggle(False)
         sandbox_vm.dispatch.assert_not_called()
+        page._on_game_mute_toggle(False)
+        assert [call.args[0] for call in sandbox_vm.dispatch.call_args_list] == [
+            SandboxSettingChanged("GAME_BLOCK_LEVEL", "All events"),
+            SandboxSettingChanged("IGNORE_GAME_REQUESTS", True),
+        ]
         page.show_debug_tab()
         logs = next(button for button in page.findChildren(QPushButton)
                     if button.text() in ("Open logs page", "Открыть страницу логов"))
@@ -756,6 +810,12 @@ def test_scoped_sandbox_context_is_exact_and_guarded(monkeypatch, sessions, tmp_
     from services import desktop_access
     from ui.windows.app_window_base import AppWindowBase
 
+    sample_id = "ctx_" + "a" * 32
+    timeline = ConversationTimeline(sessions.runtime)
+    timeline.record_message(
+        {"message_id": "reply", "content": "Sandbox reply", "context_snapshot_id": sample_id},
+        ("Kind",), actor_id="Kind",
+    )
     transition(sessions, hardcore(sessions))
     scope = sessions.desktop_sandbox_scope("Kind")
     monkeypatch.setattr(desktop_access, "services", lambda: SimpleNamespace(get_optional=lambda cls: sessions if cls is UnitySessions else None))
@@ -771,12 +831,17 @@ def test_scoped_sandbox_context_is_exact_and_guarded(monkeypatch, sessions, tmp_
     monkeypatch.setenv("NEUROMITA_BASE_DIR", str(tmp_path))
     contexts = tmp_path / "SavedMessages" / "request_contexts"
     contexts.mkdir(parents=True)
-    sample_id = "ctx_" + "a" * 32
     (contexts / f"{sample_id}.json").write_text(json.dumps({"messages": ["exact"]}), encoding="utf-8")
     (contexts.parent / "last_request_context.json").write_text(json.dumps({"messages": ["unrelated"]}), encoding="utf-8")
     model = SimpleNamespace(_finetune=Mock())
     assert ChatMessageActionsViewModel._load_context(model, sample_id, exact_only=True) == ({"messages": ["exact"]}, False)
     assert ChatMessageActionsViewModel._load_context(model, "", exact_only=True) == (None, False)
+    assert "context" not in sessions.desktop_sandbox_last_reply(scope, include_context=True)
+    snapshot = {"context_snapshot_id": sample_id, "messages": ["exact"], "model": "Sandbox model"}
+    (contexts / f"{sample_id}.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    result = sessions.desktop_sandbox_last_reply(scope, include_context=True)
+    assert result["context"] == snapshot and result["model"] == "Sandbox model"
+    assert sessions.desktop_sandbox_memory_summary(scope)["history_active"] == 1
     model._finetune.load_samples.assert_not_called()
     view.chat_scoped_sandbox_visible = False
     assert not AppWindowBase._chat_context_allowed(view, (guard, scope))

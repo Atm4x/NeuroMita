@@ -9,8 +9,8 @@ from core.events import Events, get_event_bus
 from core.services import services
 from core.state_barrier import StateUnavailable
 from domain.timeline.errors import TimelineError
-from services.desktop_access import desktop_hardcore_selected, desktop_history_only, desktop_sandbox_scope_current
-from services.unity_sessions import UnitySessions
+from services.desktop_access import desktop_hardcore_selected, desktop_sandbox_scope_current
+from services.unity_sessions import HardcoreActorMemory, UnitySessions
 from ui.widgets.character_state_presentation import (
     CharacterParamState,
     CharacterStatePanelState,
@@ -44,7 +44,7 @@ class CharacterStateViewModel(IntentViewModel[CharacterStatePanelState]):
         elif isinstance(intent, SelectCharacterStateSource) and intent != self._source:
             self._source = intent
             self._source_revision += 1
-            self.set_state(CharacterStatePanelState(saved_source=intent.sandbox_character_id is not None))
+            self.set_state(self._empty_snapshot(intent))
             self.refresh(rebuild=True)
 
     def refresh(self, *, rebuild: bool = False) -> None:
@@ -63,11 +63,24 @@ class CharacterStateViewModel(IntentViewModel[CharacterStatePanelState]):
         )
 
     def _build_source_snapshot(self, source):
+        if source.hardcore_owner is not None:
+            sessions = services().get_optional(UnitySessions)
+            unavailable = self._empty_snapshot(source)
+            if sessions is None or not source.hardcore_owner:
+                return None, unavailable
+            try:
+                scope = sessions.desktop_hardcore_actor_scope(source.hardcore_branch_id, source.hardcore_owner)
+                if scope is None:
+                    return None, unavailable
+                variables = sessions.desktop_hardcore_actor_variables(scope)
+            except (TimelineError, StateUnavailable):
+                return None, unavailable
+            return scope, self._snapshot_from_variables(unavailable, scope.owner_id, variables)
         if source.sandbox_character_id is None:
             return None, self._build_snapshot() if not desktop_hardcore_selected() else CharacterStatePanelState()
-        unavailable = CharacterStatePanelState(saved_source=True)
+        unavailable = self._empty_snapshot(source)
         sessions = services().get_optional(UnitySessions)
-        if sessions is None or desktop_history_only() or not source.sandbox_character_id:
+        if sessions is None or not source.sandbox_character_id:
             return None, unavailable
         try:
             scope = sessions.desktop_sandbox_scope(source.sandbox_character_id)
@@ -79,8 +92,18 @@ class CharacterStateViewModel(IntentViewModel[CharacterStatePanelState]):
         if saved is None:
             return scope, unavailable
         checkpoint_time, variables = saved
-        return scope, CharacterStatePanelState(
-            character_id=scope.character_id, saved_source=True, checkpoint_time=checkpoint_time,
+        return scope, self._snapshot_from_variables(replace(unavailable, checkpoint_time=checkpoint_time), scope.character_id, variables)
+
+    @staticmethod
+    def _empty_snapshot(source):
+        return CharacterStatePanelState(saved_source=source.sandbox_character_id is not None,
+                                        hardcore_source=source.hardcore_owner is not None,
+                                        hardcore_owner=source.hardcore_owner or "")
+
+    def _snapshot_from_variables(self, state, character_id, variables):
+        if not variables:
+            return state
+        return replace(state, character_id=character_id,
             attitude=self._stat(variables.get, "attitude"), boredom=self._stat(variables.get, "boredom"),
             stress=self._stat(variables.get, "stress"), secret_exposed=bool(variables.get("secretExposed", False)),
             all_variables_text=self._all_variables_text(variables),
@@ -90,9 +113,13 @@ class CharacterStateViewModel(IntentViewModel[CharacterStatePanelState]):
         if revision != self._source_revision:
             return
         scope, state = result
-        if (scope is not None and (desktop_history_only() or not desktop_sandbox_scope_current(scope))
-                or not state.saved_source and desktop_hardcore_selected()):
-            state = CharacterStatePanelState(saved_source=self._source.sandbox_character_id is not None)
+        if isinstance(scope, HardcoreActorMemory):
+            sessions = services().get_optional(UnitySessions)
+            if sessions is None or scope != sessions.desktop_hardcore_actor_scope(scope.branch_id, scope.owner_id):
+                state = self._empty_snapshot(self._source)
+        elif (scope is not None and not desktop_sandbox_scope_current(scope)
+              or not state.saved_source and not state.hardcore_source and desktop_hardcore_selected()):
+            state = self._empty_snapshot(self._source)
         self._apply_snapshot(replace(state, revision=self.state.revision + 1))
 
     def _on_refresh_event(self, event: Any) -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
@@ -8,6 +9,17 @@ from domain.hardcore_chat import HardcoreReplyRef, HardcoreTranscriptCursor, Har
 from domain.timeline.models import TimelineSelection
 from ui.mvvm import UiEffect, UiIntent
 from services.contracts import ASRCaptureState, DialogueRuntimeSnapshot
+
+
+def hardcore_perspective_items(roster):
+    counts = Counter(template for _, template in roster)
+    display_number: Counter[str] = Counter()
+    items = [("Все Миты", "All Mitas", "")]
+    for owner_id, template in roster:
+        display_number[template] += 1
+        label = f"{template} · {display_number[template]}" if counts[template] > 1 else template
+        items.append((label, label, owner_id))
+    return items
 
 
 @dataclass(frozen=True, slots=True)

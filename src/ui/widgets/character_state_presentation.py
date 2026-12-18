@@ -35,6 +35,8 @@ class CharacterStatePanelState:
     revision: int = 0
     saved_source: bool = False
     checkpoint_time: str = ""
+    hardcore_source: bool = False
+    hardcore_owner: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,3 +49,5 @@ class SelectCharacterStateSource(UiIntent):
     enabled: bool
     sandbox_character_id: str | None = None
     selection: TimelineSelection | None = None
+    hardcore_owner: str | None = None
+    hardcore_branch_id: str = ""

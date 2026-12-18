@@ -972,7 +972,7 @@ class ModelController(GenerationService, ModelStateService):
                 messages = self._project_desktop_sandbox_history(page)
                 self._history_sandbox_scope = scope
                 self.total_messages_in_history = total
-                self.loaded_messages_offset = len(messages)
+                self.loaded_messages_offset = len(page)
             except (InvalidTimelineOperation, StateUnavailable, TimelineNotFound):
                 unavailable = True
             self.event_bus.emit("history_loaded", {
@@ -1106,7 +1106,7 @@ class ModelController(GenerationService, ModelStateService):
         timeline = services().get_optional(ConversationTimeline)
         if timeline is not None:
             page = timeline.content.materialize(page)
-        return self.ui_projector.project_for_ui(page)
+        return self.ui_projector.project_for_ui(list(page))
 
     def debug_info(self, character_id: str | None = None) -> str:
         ch = self._get_character_ref(character_id) if character_id else self._get_current_character_ref()

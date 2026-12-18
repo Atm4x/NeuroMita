@@ -4,6 +4,7 @@ from contextlib import closing
 import json
 
 from domain.timeline import TimelineConflict
+from .character_state import SQLiteCharacterState
 
 
 class SQLiteUnitySessions:
@@ -121,6 +122,31 @@ class SQLiteUnitySessions:
                 "WHERE session_id=? AND pending_death_id IS NULL ORDER BY actor_id",
                 (session_id,),
             ).fetchall()
+
+    def actor_variables(self, scope):
+        """Read persisted variables for an already bound actor epoch."""
+        with closing(self._factory()) as conn:
+            conn.execute("BEGIN")
+            self._assert_actor_scope(conn, scope)
+            return {key: SQLiteCharacterState._variable(value) for key, value in conn.execute(
+                "SELECT key, value FROM variables WHERE character_id=?", (scope.owner_id,))}
+
+    def actor_memory_counts(self, scope):
+        with closing(self._factory()) as conn:
+            conn.execute("BEGIN")
+            self._assert_actor_scope(conn, scope)
+            active, forgotten = conn.execute(
+                "SELECT COUNT(CASE WHEN is_forgotten=0 THEN 1 END), "
+                "COUNT(CASE WHEN is_forgotten=1 THEN 1 END) FROM memories "
+                "WHERE character_id=? AND is_deleted=0", (scope.owner_id,),
+            ).fetchone()
+            return {"memories_active": active, "memories_forgotten": forgotten}
+
+    def _assert_actor_scope(self, conn, scope):
+        current = self._actor_memory(conn, scope.session_id, scope.actor_id)
+        if (not current or current["pending_death_id"] or current["epoch"] != scope.epoch
+                or current["template_id"] != scope.template_id):
+            raise TimelineConflict("The exact actor memory changed")
 
     def bind_actor_memory(self, session_id, actor_id, template_id):
         with closing(self._factory()) as conn:
