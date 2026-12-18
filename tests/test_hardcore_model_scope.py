@@ -19,7 +19,8 @@ from managers.character_manager import CharacterManager
 from managers.conversation_event_writer import ConversationEventWriter
 from managers.rag.rag_manager import RAGManager
 from services.character_registry import ManagedCharacterRegistry
-from services.contracts import CharacterRegistry, ChatGenerationRequest, PromptBuilderService, SettingsService
+from services.contracts import CharacterRegistry, ChatGenerationRequest, GameLinkService, PromptBuilderService, SettingsService
+from services.game_link_service import DisconnectedGameLinkService
 from services.conversation_timeline import ConversationTimeline
 from services.unity_sessions import UnitySessions
 
@@ -73,6 +74,7 @@ class HardcoreModelScopeTests(unittest.TestCase):
         self.sandbox = fixture.runtime.timeline.branch
         self.sessions = UnitySessions(fixture.coordinator, SQLiteUnitySessions(fixture.database.get_connection))
         self.register(UnitySessions, self.sessions)
+        self.register(GameLinkService, DisconnectedGameLinkService())
         self.transition("into-hc", "hardcore_new", initial_world=(
             {"snapshot_id": "initial-world", "sha256": "b" * 64, "version": 1, "scene": "KindHouse"}))
         branch = self.f.runtime.timeline.branch

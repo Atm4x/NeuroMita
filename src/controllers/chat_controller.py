@@ -599,7 +599,7 @@ class ChatController(ChatService, GenerationActivityService):
                         or str(event_type or "chat") != "chat" or sender != "Player"
                         or image_data or game_state or dialogue is not None or system_input or participants):
                     raise InvalidTimelineOperation("Invalid scoped Desktop Sandbox generation")
-                sessions.assert_desktop_sandbox_scope(desktop_sandbox_scope)
+                sessions.assert_desktop_sandbox_write_scope(desktop_sandbox_scope)
             elif sessions is not None and sessions.active_requires_exact_actor_memory():
                 raise InvalidTimelineOperation("An active Hardcore turn needs a verified actor memory stamp")
             elif dialogue is not None and dialogue.conversation_id:
@@ -825,7 +825,7 @@ class ChatController(ChatService, GenerationActivityService):
             if exact_scope is not None:
                 sessions.assert_actor_memory(exact_scope)
             if desktop_sandbox_scope is not None:
-                sessions.assert_desktop_sandbox_scope(desktop_sandbox_scope)
+                sessions.assert_desktop_sandbox_write_scope(desktop_sandbox_scope)
                 return result
             if result is None:
                 trace_status = "error"
@@ -1217,7 +1217,7 @@ class ChatController(ChatService, GenerationActivityService):
                 if type(desktop) is not DesktopSandboxScope or sessions is None:
                     return
                 try:
-                    runtime = sessions.desktop_sandbox_runtime(desktop)
+                    runtime = sessions.desktop_sandbox_runtime(desktop, desktop_write=True)
                     kwargs["timeline_turn"] = runtime.capture(character_id=desktop.character_id)
                 except (InvalidTimelineOperation, StateUnavailable, TimelineNotFound):
                     finish_desktop()
@@ -1242,7 +1242,7 @@ class ChatController(ChatService, GenerationActivityService):
                     def completed(done):
                         try:
                             result = done.result()
-                            sessions.assert_desktop_sandbox_scope(desktop)
+                            sessions.assert_desktop_sandbox_write_scope(desktop)
                         except Exception:
                             # The global generation queue also checks its StateBarrier
                             # before entering _run_request; that failure still ends
@@ -1304,10 +1304,10 @@ class ChatController(ChatService, GenerationActivityService):
         data = event.data or {}
         desktop = data.get("desktop_sandbox_scope")
         route_guard = data.get("desktop_chat_guard")
-        if self._ambient_hardcore_blocks_desktop_edit() and (
-            desktop is not None
-            or parse_player_message_source(data.get("player_message_source")) is PlayerMessageSource.APPLICATION
-        ):
+        from services.desktop_access import desktop_history_only
+        is_desktop = parse_player_message_source(data.get("player_message_source")) is PlayerMessageSource.APPLICATION
+        if (desktop is not None and desktop_history_only()
+                or desktop is None and is_desktop and self._ambient_hardcore_blocks_desktop_edit()):
             return
         if desktop is not None and (
                 type(desktop) is not DesktopSandboxScope or desktop.character_id != data.get("character_id")

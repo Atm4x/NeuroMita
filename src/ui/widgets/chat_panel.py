@@ -153,7 +153,7 @@ class ChatPanel(QWidget):
         if self._conversation_title_label is not None:
             self._sandbox_mode.setChecked(not show_hardcore)
             self._hardcore_mode.setChecked(show_hardcore)
-            self._history_button.setVisible(not state.read_only)
+            self._history_button.setVisible(not state.read_only and not state.show_scoped_sandbox)
             self._clear_button.setVisible(not state.read_only)
             self._composer.setVisible(not read_only)
             self.chat_window.setVisible(not show_hardcore)
@@ -179,7 +179,9 @@ class ChatPanel(QWidget):
                 self._hardcore_scroll_scope = None
                 self._last_older_request = None
             if state.show_scoped_sandbox:
-                self._conversation_title_label.setText(_("История", "History"))
+                self._conversation_title_label.setText(
+                    _("История", "History") if read_only else state.sandbox_history_character
+                )
                 self._conversation_source_label.hide()
                 self._render_sandbox_perspectives(state)
         self.composer_warning_label.setText(
@@ -187,12 +189,12 @@ class ChatPanel(QWidget):
         )
         self.composer_bar.setVisible(not state.blocked and not state.read_only)
         self.composer_warning.setVisible(state.blocked)
-        cancel_mode = state.active_generation_count > 0 and not read_only
+        cancel_mode = state.active_generation_count > 0 and not read_only and not state.show_scoped_sandbox
         self._set_send_button_mode(cancel_mode)
         self.send_button.setEnabled(not state.read_only and (cancel_mode or state.can_submit))
         self.user_entry.setReadOnly(state.read_only)
-        self.attach_button.setEnabled(not state.read_only)
-        self.send_screen_button.setEnabled(not state.read_only)
+        self.attach_button.setEnabled(not state.read_only and not state.show_scoped_sandbox)
+        self.send_screen_button.setEnabled(not state.read_only and not state.show_scoped_sandbox)
         self._render_microphone(state)
         if old.mode_revision != state.mode_revision:
             self.history_view_changed.emit(read_only)
@@ -359,7 +361,8 @@ class ChatPanel(QWidget):
         listening = capture.active and capture.permitted
         self.microphone_button.setVisible(capture.enabled)
         self.microphone_button.setEnabled(
-            not state.read_only and capture.ready and (not capture.active or state.capture_owned)
+            not state.read_only and not state.show_scoped_sandbox
+            and capture.ready and (not capture.active or state.capture_owned)
         )
         phase = "error" if capture.error else capture.phase
         if capture.error:
@@ -437,7 +440,7 @@ class ChatPanel(QWidget):
     def _on_send_button_clicked(self) -> None:
         if self._state.read_only:
             return
-        if self._state.active_generation_count > 0:
+        if self._state.active_generation_count > 0 and not self._state.show_scoped_sandbox:
             self._actions.cancel_active_generations()
             return
         self._send_if_available()

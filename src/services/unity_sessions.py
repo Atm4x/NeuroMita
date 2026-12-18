@@ -37,15 +37,19 @@ class DesktopSandboxScope:
 class _PinnedDesktopSandbox:
     """The normal conversation runtime can select only this verified branch."""
 
-    def __init__(self, sessions, scope):
+    def __init__(self, sessions, scope, *, desktop_write=False):
         self._sessions, self._scope = sessions, scope
+        self._desktop_write = desktop_write
 
     def selection(self, workspace: str) -> TimelineSelection:
         # Called under the application's StateBarrier by timeline mutations.
         # Never acquire UnitySessions._lock here; a Unity transition holds it
         # while it waits for the barrier to drain.
         session, scope = self._sessions, self._scope
-        session.assert_desktop_sandbox_scope(scope)
+        if self._desktop_write:
+            session.assert_desktop_sandbox_write_scope(scope)
+        else:
+            session.assert_desktop_sandbox_scope(scope)
         return TimelineSelection(scope.branch_id, scope.observed_selection.generation)
 
     def select(self, workspace, branch_id, *, expected):
@@ -225,10 +229,20 @@ class UnitySessions:
                 or scope != self._read_desktop_sandbox_scope(scope.character_id)):
             raise StateUnavailable("Desktop Sandbox session or character history changed")
 
-    def desktop_sandbox_runtime(self, scope):
+    def assert_desktop_sandbox_write_scope(self, scope):
+        from services.desktop_access import desktop_history_only
+
         self.assert_desktop_sandbox_scope(scope)
+        if desktop_history_only(self):
+            raise StateUnavailable("Desktop Sandbox is read-only while Hardcore is connected")
+
+    def desktop_sandbox_runtime(self, scope, *, desktop_write=False):
+        if desktop_write:
+            self.assert_desktop_sandbox_write_scope(scope)
+        else:
+            self.assert_desktop_sandbox_scope(scope)
         return SessionTimelineRuntime(
-            self.runtime.repository, _PinnedDesktopSandbox(self, scope),
+            self.runtime.repository, _PinnedDesktopSandbox(self, scope, desktop_write=desktop_write),
             workspace_name="desktop-sandbox-view", state=self.runtime.state)
 
     @contextmanager
@@ -242,6 +256,22 @@ class UnitySessions:
             queries = self.runtime.history_queries
             return (queries.count(scope.branch_id, scope.character_id),
                     queries.page(scope.branch_id, scope.character_id, limit=limit, offset=offset))
+
+    def desktop_sandbox_saved_variables(self, scope):
+        with self.desktop_sandbox_access(scope) as timeline:
+            checkpoints = self.store.checkpoints(scope.branch_id)
+            if not checkpoints:
+                return None
+            event = timeline.event(checkpoints[0]["checkpoint_id"])
+            if event.kind is not EventKind.CHECKPOINT:
+                return None
+            snapshot = event.payload.to_dict().get("snapshot", {})
+            store = snapshot.get("participants", {}).get("character_store", {})
+            character = store.get("state", {}).get("characters", {}).get(scope.character_id, {})
+            variables = character.get("variables")
+            if not isinstance(variables, dict) or not variables:
+                return None
+            return event.occurred_at, variables
 
     def _settle_admission(self):
         with self.runtime.state.bind(self.runtime.state.current_ticket()), self.runtime.state.exclusive():

@@ -94,6 +94,11 @@ class SandboxCharacterSelected(UiIntent):
 
 
 @dataclass(frozen=True, slots=True)
+class SandboxHistoryPerspectiveChanged(UiIntent):
+    character_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class SandboxSettingChanged(UiIntent):
     key: str
     value: Any

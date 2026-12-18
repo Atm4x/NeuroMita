@@ -88,6 +88,7 @@ def test_open_hardcore_modal_tracks_existing_exact_chat_projection(change, stays
         )
         registry = SimpleNamespace(get_optional=lambda cls: fixture.service if cls is UnitySessions else None)
         monkeypatch.setattr(panel_vm, "desktop_history_only", fixture.service.active_requires_exact_actor_memory)
+        monkeypatch.setattr(panel_vm, "desktop_hardcore_selected", fixture.service.active_requires_exact_actor_memory)
         with patch.object(panel_vm, "services", return_value=registry):
             vm = ProjectedViewModel()
             panel = ChatPanel(None, vm, ChatPanelActions(*(Mock() for _ in range(7))))

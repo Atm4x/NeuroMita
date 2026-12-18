@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from controllers.gui.intent_view_model import IntentViewModel
-from services.desktop_access import desktop_history_only
+from services.desktop_access import desktop_hardcore_selected
 from ui.chat.message_actions_presentation import (
     DeleteChatMessage,
     EditChatMessage,
@@ -50,7 +50,7 @@ class ChatMessageActionsViewModel(IntentViewModel[_ChatMessageActionsState]):
 
     def dispatch(self, intent: Any) -> None:
         scoped_context = isinstance(intent, ViewChatSampleContext) and intent.history_guard is not None
-        if desktop_history_only() and not scoped_context:
+        if desktop_hardcore_selected() and not scoped_context:
             return
         if isinstance(intent, DeleteChatMessage):
             self._events.publish(

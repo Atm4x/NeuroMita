@@ -26,6 +26,7 @@ class ChatPanelState:
     capture: ASRCaptureState = ASRCaptureState()
     capture_owned: bool = False
     hardcore_active: bool = False
+    hardcore_live: bool = True
     hardcore_selected: bool | None = None
     sandbox_history_character: str = ""
     sandbox_history_characters: tuple[str, ...] = ()
@@ -45,11 +46,12 @@ class ChatPanelState:
 
     @property
     def show_hardcore(self) -> bool:
-        return self.hardcore_active if self.hardcore_selected is None else self.hardcore_selected
+        return (self.hardcore_active and self.hardcore_live
+                if self.hardcore_selected is None else self.hardcore_selected)
 
     @property
     def read_only(self) -> bool:
-        return self.hardcore_active or self.show_hardcore
+        return (self.hardcore_active and self.hardcore_live) or self.show_hardcore
 
     @property
     def show_scoped_sandbox(self) -> bool:
@@ -61,7 +63,8 @@ class ChatPanelState:
 
     @property
     def can_submit(self) -> bool:
-        return self.can_send and not self.read_only and not self.asr_busy
+        return (self.can_send and not self.read_only and not self.asr_busy
+                and (not self.show_scoped_sandbox or (self.has_text and not self.staged_count)))
 
 
 @dataclass(frozen=True, slots=True)

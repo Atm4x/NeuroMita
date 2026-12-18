@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from domain.timeline.models import TimelineSelection
 from ui.mvvm import UiIntent
 
 
@@ -32,8 +33,17 @@ class CharacterStatePanelState:
     all_variables_text: str = "—"
     loading: bool = False
     revision: int = 0
+    saved_source: bool = False
+    checkpoint_time: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class RefreshCharacterState(UiIntent):
     rebuild: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SelectCharacterStateSource(UiIntent):
+    enabled: bool
+    sandbox_character_id: str | None = None
+    selection: TimelineSelection | None = None

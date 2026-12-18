@@ -941,10 +941,12 @@ class ModelController(GenerationService, ModelStateService):
         self.total_messages_in_history = 0
         self.loading_more_history = False
 
-        ch = (
+        sandbox_projection = self._is_desktop_sandbox_history(history_guard)
+        sessions = services().get_optional(UnitySessions)
+        scoped_history = sandbox_projection or (sessions is not None and sessions.active_requires_exact_actor_memory())
+        ch = None if scoped_history else (
             self._get_character_ref(requested_character_id)
-            if requested_character_id
-            else self._get_current_character_ref()
+            if requested_character_id else self._get_current_character_ref()
         )
         character_id = str(getattr(ch, "char_id", "") or requested_character_id) if ch else requested_character_id
         self._history_character_id = character_id
@@ -959,9 +961,7 @@ class ModelController(GenerationService, ModelStateService):
 
         # A retained Hardcore game branch is never the desktop Sandbox
         # transcript, including when both branches contain the same Mita.
-        sandbox_projection = self._is_desktop_sandbox_history(history_guard)
-        sessions = services().get_optional(UnitySessions)
-        if sandbox_projection or sessions is not None and sessions.active_requires_exact_actor_memory():
+        if scoped_history:
             messages = []
             unavailable = False
             try:
@@ -1536,7 +1536,7 @@ class ModelController(GenerationService, ModelStateService):
                 or request.timeline_initiate or request.game_state or request.dialogue
                 or request.system_input or request.participants or request.image_data):
             raise InvalidTimelineOperation("Invalid scoped Desktop Sandbox generation")
-        scoped_runtime = sessions.desktop_sandbox_runtime(desktop)
+        scoped_runtime = sessions.desktop_sandbox_runtime(desktop, desktop_write=True)
         with conversation.use_runtime(scoped_runtime):
             return self._generate_chat(request)
 

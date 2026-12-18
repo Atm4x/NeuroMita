@@ -27,6 +27,7 @@ from ui.chat.message_widget import AVATAR_MAP, _get_avatar_dir
 from ui.pages.sandbox_presentation import (
     SandboxActivated,
     SandboxCharacterSelected,
+    SandboxHistoryPerspectiveChanged,
     SandboxClearHistoryRequested,
     SandboxModelSelected,
     SandboxOpenHistory,
@@ -39,7 +40,9 @@ from ui.pages.sandbox_presentation import (
     SandboxState,
 )
 from ui.widgets.chat_panel import ChatPanel
+from ui.widgets.chat_panel_presentation import ChatSandboxPerspectiveSelected
 from ui.widgets.character_state_panel import CharacterStatePanel
+from ui.widgets.character_state_presentation import SelectCharacterStateSource
 from ui.widgets.tr_combobox import TRQComboBox
 from utils import _
 from localization.live import register_if_tr, tr_set
@@ -665,7 +668,10 @@ class SandboxPage(QWidget):
         # diagnostics panels' live widgets.
         self._panels = {}
         self._sandbox_only_controls: list[QWidget] = []
+        self._ambient_only_controls: list[QWidget] = []
         self._read_only = False
+        self._scoped_sandbox = False
+        self._inspector_source = None
         self._budget_bar = None
         self._budget_value = None
         self._lr_values = {}
@@ -751,11 +757,23 @@ class SandboxPage(QWidget):
             self._refresh_debug_summary()
 
     def _render_chat_access(self, state) -> None:
-        if state.read_only == self._read_only:
+        scoped_character = state.sandbox_history_character if state.show_scoped_sandbox and not state.read_only else None
+        source = (state.read_only, scoped_character, state.session_selection)
+        if source != self._inspector_source:
+            self._inspector_source = source
+            self._view_model.dispatch(SandboxHistoryPerspectiveChanged(scoped_character))
+            self._character_state_view_model.dispatch(SelectCharacterStateSource(
+                not state.read_only, scoped_character, state.session_selection,
+            ))
+        if (state.read_only, state.show_scoped_sandbox) == (self._read_only, self._scoped_sandbox):
             return
         self._read_only = state.read_only
+        self._scoped_sandbox = state.show_scoped_sandbox
         for widget in self._sandbox_only_controls:
             widget.setVisible(not self._read_only)
+        ambient = not (self._read_only or self._scoped_sandbox)
+        for widget in self._ambient_only_controls:
+            widget.setVisible(ambient)
         for row in (self._game_status_row, self._voice_status_row, self._mic_status_row,
                     self._mic_instant_row, self._rag_status_row):
             row.set_read_only(self._read_only)
@@ -1261,7 +1279,11 @@ class SandboxPage(QWidget):
 
     def _on_chat_character_changed(self, character_id):
         character_id = str(character_id or "").strip()
-        if not character_id:
+        if not character_id or self._read_only:
+            return
+
+        if self._scoped_sandbox:
+            self._chat_panel_view_model.dispatch(ChatSandboxPerspectiveSelected(character_id))
             return
 
         self._view_model.dispatch(SandboxCharacterSelected(character_id))
@@ -1272,7 +1294,7 @@ class SandboxPage(QWidget):
         self._refresh_debug_summary()
 
     def _open_selected_character_history(self):
-        if self._read_only or self._view_model.history_only():
+        if self._read_only or self._scoped_sandbox or self._view_model.history_only():
             return
         combo = self._chat_character_combobox
         character_id = combo.currentText().strip() if combo is not None else ""
@@ -2119,6 +2141,7 @@ class SandboxPage(QWidget):
         reset_btn.setProperty("danger", True)
         reset_btn.clicked.connect(self._on_reset_character)
         actions_layout.addWidget(reset_btn)
+        self._ambient_only_controls.extend((reset_btn, view_last_btn))
         layout.addWidget(actions_strip)
         self._panels["actions"] = actions_strip
 
@@ -2139,6 +2162,7 @@ class SandboxPage(QWidget):
                 default = SANDBOX_PANEL_DEFAULTS.get(key, True)
                 widget.setVisible(
                     (not self._read_only or key == "status")
+                    and (not self._scoped_sandbox or key not in ("capture", "last_request"))
                     and bool(self._setting(_panel_key(key), default))
                 )
 
@@ -2248,11 +2272,11 @@ class SandboxPage(QWidget):
     def _on_view_last_request(self) -> None:
         """Open the last-request context viewer. Reuses the host view's handler
         so the SavedMessages fallback lookup stays in one place."""
-        if not self._read_only and not self._view_model.history_only():
+        if not self._read_only and not self._scoped_sandbox and not self._view_model.history_only():
             self._page_actions.view_last_context()
 
     def _on_reset_character(self) -> None:
-        if self._read_only or self._view_model.history_only():
+        if self._read_only or self._scoped_sandbox or self._view_model.history_only():
             return
         char_id = self._get_current_character_id()
         if not char_id:
@@ -2467,7 +2491,8 @@ class SandboxPage(QWidget):
         api_btn.clicked.connect(lambda: self._jump_to_settings("api"))
         diagnostics_layout.addWidget(api_btn)
         layout.addWidget(diagnostics_strip)
-        self._sandbox_only_controls.extend((db_btn, api_btn))
+        self._ambient_only_controls.append(db_btn)
+        self._sandbox_only_controls.append(api_btn)
 
         # ── Параметры отладки (migrated debug panel) ────────────────────────
         debug_panel_strip, debug_panel_layout = self._make_strip(
@@ -2489,7 +2514,7 @@ class SandboxPage(QWidget):
             err.setWordWrap(True)
             debug_panel_layout.addWidget(err)
         layout.addWidget(debug_panel_strip)
-        self._sandbox_only_controls.append(debug_panel_strip)
+        self._ambient_only_controls.append(debug_panel_strip)
 
         layout.addStretch(1)
         return self._wrap_in_scroll(page)

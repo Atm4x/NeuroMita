@@ -1,15 +1,22 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from typing import Any
 
 from controllers.gui.intent_view_model import IntentViewModel
 from core.events import Events, get_event_bus
+from core.services import services
+from core.state_barrier import StateUnavailable
+from domain.timeline.errors import TimelineError
+from services.desktop_access import desktop_hardcore_selected, desktop_history_only, desktop_sandbox_scope_current
+from services.unity_sessions import UnitySessions
 from ui.widgets.character_state_presentation import (
     CharacterParamState,
     CharacterStatePanelState,
     CharacterStatState,
     RefreshCharacterState,
+    SelectCharacterStateSource,
 )
 
 
@@ -17,6 +24,8 @@ class CharacterStateViewModel(IntentViewModel[CharacterStatePanelState]):
     def __init__(self, *, current_character, parent=None) -> None:
         super().__init__(CharacterStatePanelState(), parent)
         self._current_character = current_character
+        self._source = SelectCharacterStateSource(True)
+        self._source_revision = 0
         self._rebuild_requested = True
         bus = get_event_bus()
         for event_name in (
@@ -32,17 +41,59 @@ class CharacterStateViewModel(IntentViewModel[CharacterStatePanelState]):
     def dispatch(self, intent: Any) -> None:
         if isinstance(intent, RefreshCharacterState):
             self.refresh(rebuild=bool(intent.rebuild))
+        elif isinstance(intent, SelectCharacterStateSource) and intent != self._source:
+            self._source = intent
+            self._source_revision += 1
+            self.set_state(CharacterStatePanelState(saved_source=intent.sandbox_character_id is not None))
+            self.refresh(rebuild=True)
 
     def refresh(self, *, rebuild: bool = False) -> None:
+        source = self._source
+        revision = self._source_revision
+        if not source.enabled:
+            return
         self._rebuild_requested = self._rebuild_requested or bool(rebuild)
         if not self.state.loading:
             self.update_state(loading=True)
         self.run_coalesced(
             "character-state-refresh",
-            self._build_snapshot,
-            self._apply_snapshot,
-            lambda _error: self.update_state(loading=False),
+            lambda: self._build_source_snapshot(source),
+            lambda result: self._apply_source_snapshot(revision, result),
+            lambda _error: self.update_state(loading=False) if revision == self._source_revision else None,
         )
+
+    def _build_source_snapshot(self, source):
+        if source.sandbox_character_id is None:
+            return None, self._build_snapshot() if not desktop_hardcore_selected() else CharacterStatePanelState()
+        unavailable = CharacterStatePanelState(saved_source=True)
+        sessions = services().get_optional(UnitySessions)
+        if sessions is None or desktop_history_only() or not source.sandbox_character_id:
+            return None, unavailable
+        try:
+            scope = sessions.desktop_sandbox_scope(source.sandbox_character_id)
+            if source.selection is not None and scope.observed_selection != source.selection:
+                return None, unavailable
+            saved = sessions.desktop_sandbox_saved_variables(scope)
+        except (TimelineError, StateUnavailable):
+            return None, unavailable
+        if saved is None:
+            return scope, unavailable
+        checkpoint_time, variables = saved
+        return scope, CharacterStatePanelState(
+            character_id=scope.character_id, saved_source=True, checkpoint_time=checkpoint_time,
+            attitude=self._stat(variables.get, "attitude"), boredom=self._stat(variables.get, "boredom"),
+            stress=self._stat(variables.get, "stress"), secret_exposed=bool(variables.get("secretExposed", False)),
+            all_variables_text=self._all_variables_text(variables),
+        )
+
+    def _apply_source_snapshot(self, revision, result):
+        if revision != self._source_revision:
+            return
+        scope, state = result
+        if (scope is not None and (desktop_history_only() or not desktop_sandbox_scope_current(scope))
+                or not state.saved_source and desktop_hardcore_selected()):
+            state = CharacterStatePanelState(saved_source=self._source.sandbox_character_id is not None)
+        self._apply_snapshot(replace(state, revision=self.state.revision + 1))
 
     def _on_refresh_event(self, event: Any) -> None:
         rebuild = getattr(event, "name", "") in {
@@ -68,9 +119,9 @@ class CharacterStateViewModel(IntentViewModel[CharacterStatePanelState]):
         )
         return CharacterStatePanelState(
             character_id=character_id,
-            attitude=self._stat(character, "attitude"),
-            boredom=self._stat(character, "boredom"),
-            stress=self._stat(character, "stress"),
+            attitude=self._stat(character.get_variable, "attitude"),
+            boredom=self._stat(character.get_variable, "boredom"),
+            stress=self._stat(character.get_variable, "stress"),
             secret_exposed=bool(variables.get("secretExposed", False)),
             custom_params=custom,
             all_variables_text=self._all_variables_text(variables),
@@ -83,11 +134,11 @@ class CharacterStateViewModel(IntentViewModel[CharacterStatePanelState]):
         self.set_state(state)
 
     @staticmethod
-    def _stat(character: Any, key: str) -> CharacterStatState:
+    def _stat(get_variable, key: str) -> CharacterStatState:
         try:
-            value = float(character.get_variable(key, 0.0) or 0.0)
-            minimum = float(character.get_variable(f"{key}_min", 0.0))
-            maximum = float(character.get_variable(f"{key}_max", 100.0))
+            value = float(get_variable(key, 0.0) or 0.0)
+            minimum = float(get_variable(f"{key}_min", 0.0))
+            maximum = float(get_variable(f"{key}_max", 100.0))
         except Exception:
             value, minimum, maximum = 0.0, 0.0, 100.0
         return CharacterStatState(value=value, minimum=minimum, maximum=maximum)

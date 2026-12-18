@@ -951,7 +951,7 @@ class UnitySessionTests(unittest.TestCase):
             )
             registry = SimpleNamespace(get_optional=lambda cls: self.service if cls is UnitySessions else None)
             with (patch.object(panel_vm, "services", return_value=registry),
-                  patch.object(panel_vm, "desktop_history_only", return_value=True)):
+                  patch.object(panel_vm, "desktop_hardcore_selected", return_value=True)):
                 panel_vm.ChatPanelViewModel._open_hardcore_reply_context(model, refs[a_reply])
                 worker, apply = jobs.pop()
                 read = worker()

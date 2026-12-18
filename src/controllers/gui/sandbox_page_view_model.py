@@ -10,12 +10,13 @@ from controllers.gui.sandbox_page_controller import SandboxPageController
 from core.events import Events, get_event_bus
 from main_logger import logger
 from services.contracts import SettingsService
-from services.desktop_access import desktop_history_only
+from services.desktop_access import desktop_hardcore_selected, desktop_history_only
 from core.services import use
 from ui.pages.sandbox_presentation import (
     SandboxActivated,
     SandboxBudgetState,
     SandboxCharacterSelected,
+    SandboxHistoryPerspectiveChanged,
     SandboxClearHistoryRequested,
     SandboxLastRequestState,
     SandboxMemoryState,
@@ -72,6 +73,8 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
             parent,
         )
         self._request_started_at: float | None = None
+        self._history_character_id: str | None = None
+        self._selector_revision = 0
 
         bus = get_event_bus()
         for event_name, callback in (
@@ -96,6 +99,13 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
         self.track_subscription(self._settings.subscribe(self._on_setting_changed))
 
     def dispatch(self, intent: Any) -> None:
+        if isinstance(intent, SandboxHistoryPerspectiveChanged):
+            if intent.character_id != self._history_character_id:
+                self._history_character_id = intent.character_id
+                self._selector_revision += 1
+                self._update(current_character_id=intent.character_id or "", current_prompt="", current_model_id=None)
+                self.refresh_selectors()
+            return
         if isinstance(intent, SandboxActivated):
             self.refresh_all()
             return
@@ -108,18 +118,23 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
             self._select_model(intent.preset_id)
             return
         if isinstance(intent, SandboxPromptSelected):
-            self._select_prompt(intent.prompt_set)
+            if not desktop_hardcore_selected():
+                self._select_prompt(intent.prompt_set)
             return
         if isinstance(intent, SandboxCharacterSelected):
-            self._select_character(intent.character_id, intent.reload_data)
+            if not desktop_hardcore_selected():
+                self._select_character(intent.character_id, intent.reload_data)
             return
         if isinstance(intent, SandboxSettingChanged):
             self._set_setting(intent.key, intent.value)
             return
         if isinstance(intent, SandboxClearHistoryRequested):
-            self._clear_history(intent.character_id)
+            if not desktop_hardcore_selected():
+                self._clear_history(intent.character_id)
             return
         if isinstance(intent, SandboxOpenHistoryRequested):
+            if desktop_hardcore_selected():
+                return
             cid = str(intent.character_id or self.state.current_character_id).strip()
             if cid:
                 try:
@@ -162,10 +177,14 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
         return label[: cls._MODEL_LABEL_MAX_LENGTH - 3].rstrip() + "..."
 
     def refresh_selectors(self) -> None:
+        selected = self._history_character_id
+        revision = self._selector_revision
         self._update(selectors_loading=True, error=None)
 
         def worker() -> dict[str, Any]:
             characters, current_character = self._controller.character_snapshot()
+            if selected is not None:
+                current_character = selected
             meta, current_model_id = self._controller.model_snapshot(current_character)
             character_id, prompts, current_prompt = self._controller.prompt_snapshot(
                 current_character
@@ -193,9 +212,12 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
             }
 
         def applied(payload: dict[str, Any]) -> None:
-            self._update(selectors_loading=False, error=None, **payload)
+            if revision == self._selector_revision:
+                self._update(selectors_loading=False, error=None, **payload)
 
         def failed(error: Exception) -> None:
+            if revision != self._selector_revision:
+                return
             self._update(selectors_loading=False, error=format_exception(error))
             self.emit_effect(SandboxShowError("Sandbox", format_exception(error)))
 

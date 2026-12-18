@@ -233,20 +233,26 @@ def test_sandbox_selector_preserves_provider_labels():
     from controllers.gui.sandbox_page_view_model import SandboxPageViewModel
     updates = []
     controller = SimpleNamespace(
-        character_snapshot=lambda: (['Crazy'], 'Crazy'),
+        character_snapshot=lambda: (['Crazy', 'Kind'], 'Crazy'),
         model_snapshot=lambda character: ({'custom': [
             {'id': 1, 'name': 'ChatGPT', 'protocol_id': 'chatgpt_plan_default'},
             {'id': 2, 'name': 'Other', 'protocol_id': 'openai_compatible_default'},
-        ]}, 1),
-        prompt_snapshot=lambda character: ('Crazy', [], ''),
+        ]}, 2 if character == 'Kind' else 1),
+        prompt_snapshot=lambda character: (character, [character + ' pack'], character + ' pack'),
     )
     view_model = SimpleNamespace(_controller=controller, _update=lambda **kwargs: updates.append(kwargs),
+                                 _history_character_id=None, _selector_revision=0,
                                  _model_label=SandboxPageViewModel._model_label,
                                  run_coalesced=lambda name, worker, applied, failed: applied(worker()))
     SandboxPageViewModel.refresh_selectors(view_model)
     items = updates[-1]['model_items']
     assert items[0].label == 'ChatGPT'
     assert items[1].label == 'Other'
+    view_model._history_character_id = 'Kind'
+    SandboxPageViewModel.refresh_selectors(view_model)
+    assert updates[-1]['current_character_id'] == 'Kind'
+    assert updates[-1]['current_model_id'] == 2
+    assert updates[-1]['current_prompt'] == 'Kind pack'
 
 
 def test_sandbox_model_selector_only_updates_model_value(editor):

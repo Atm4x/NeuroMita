@@ -168,8 +168,14 @@ class CharacterStatePanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
 
+        self._source_notice = QLabel()
+        self._source_notice.setWordWrap(True)
+        self._source_notice.setVisible(False)
+        root.addWidget(self._source_notice)
+
         # ── Core stats card ──
         core_card = QFrame()
+        self._core_card = core_card
         core_card.setObjectName("SandboxInspectorCard")
         core_layout = QVBoxLayout(core_card)
         core_layout.setContentsMargins(14, 14, 14, 14)
@@ -218,6 +224,7 @@ class CharacterStatePanel(QWidget):
 
         # ── All variables collapsible ──
         all_card = QFrame()
+        self._all_card = all_card
         all_card.setObjectName("SandboxInspectorCard")
         all_layout = QVBoxLayout(all_card)
         all_layout.setContentsMargins(14, 14, 14, 14)
@@ -317,7 +324,18 @@ class CharacterStatePanel(QWidget):
         self._view_model.dispatch(RefreshCharacterState(rebuild=rebuild))
 
     def render(self, state: CharacterStatePanelState) -> None:
+        self._source_notice.setVisible(state.saved_source)
+        self._source_notice.setText(
+            _("Состояние из сохранения Sandbox", "Saved Sandbox state") if state.character_id else
+            _("Загрузка сохранённого состояния…", "Loading saved state…") if state.loading else
+            _("Сохранённое состояние Sandbox недоступно", "Saved Sandbox state unavailable")
+        )
+        self._source_notice.setToolTip(state.checkpoint_time)
+        show_cards = not state.saved_source or bool(state.character_id)
+        self._core_card.setVisible(show_cards)
+        self._all_card.setVisible(show_cards)
         if not state.character_id:
+            self._current_char_id = ""
             self._attitude_bar.set_value(0)
             self._boredom_bar.set_value(0)
             self._stress_bar.set_value(0)
