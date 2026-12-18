@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 from core.services import use
 from services.unity_sessions import UnitySessions
 from domain.timeline import InvalidTimelineOperation, TimelineConflict
 from core.state_barrier import StateUnavailable
+
+
+logger = logging.getLogger(__name__)
 
 
 class TimelineAction:
@@ -23,6 +27,9 @@ class TimelineAction:
             response["body"] = await asyncio.to_thread(self._dispatch, request, ctx)
             response["ok"] = True
         except Exception as exc:
+            if not isinstance(exc, (InvalidTimelineOperation, TimelineConflict, StateUnavailable)):
+                logger.exception("Timeline command %s failed (operation=%s, request=%s)",
+                                 request.get("command"), request.get("operation_id"), request.get("req_id"))
             message = str(exc) if isinstance(exc, (InvalidTimelineOperation, TimelineConflict, StateUnavailable)) else (
                 "Не удалось выполнить операцию истории. Проверьте соединение и незавершённые переходы.")
             response.update(ok=False, error=type(exc).__name__,
