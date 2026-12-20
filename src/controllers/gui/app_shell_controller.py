@@ -32,7 +32,7 @@ from managers.timeline_history_view import TimelineHistoryView
 from core.state_barrier import StateUnavailable
 from domain.timeline.errors import InvalidTimelineOperation, TimelineNotFound
 from domain.timeline import EventKind
-from services.desktop_access import desktop_hardcore_selected, desktop_history_only, desktop_sandbox_scope_current
+from services.desktop_access import DesktopEdit, desktop_revision, desktop_hardcore_selected, desktop_history_only, desktop_sandbox_scope_current
 from utils import getTranslationVariant as _
 
 from .async_runner import dispatch_to_gui, run_async
@@ -189,8 +189,12 @@ class AppShellController:
         data = event.data or {}
         character_id = str(data.get("character_id") or "").strip()
 
+        revision = desktop_revision()
+        guard = getattr(self._view, 'chat_history_guard', None)
+
         def apply():
-            if self._closed:
+            if (self._closed or revision != desktop_revision()
+                    or guard != getattr(self._view, 'chat_history_guard', None)):
                 return
             if not data.get("all_characters") and character_id != self.current_character_id():
                 return
@@ -227,8 +231,13 @@ class AppShellController:
     def _chat_history_only(self) -> bool:
         return getattr(self._view, "chat_history_only", False) is True or desktop_history_only()
 
-    @staticmethod
-    def desktop_history_only() -> bool:
+    def desktop_history_only(self) -> bool:
+        guard = getattr(self._view, "chat_history_guard", None)
+        if isinstance(guard, tuple) and guard and isinstance(guard[0], tuple):
+            _, profile, selection = guard[0]
+            current = desktop_revision()
+            if (profile, selection) != (current[:2] if current else ("", None)):
+                return True
         return desktop_history_only()
 
     @staticmethod
@@ -322,6 +331,9 @@ class AppShellController:
                 "trace_id": trace_id,
             })
             return True
+        edit = DesktopEdit.capture()
+        if not edit.allowed:
+            return False
         if from_entry and self._handle_stage_command(user_input, character_id):
             if getattr(self._view, "user_entry", None) is not None:
                 self._view.user_entry.clear()
@@ -329,8 +341,12 @@ class AppShellController:
         auto_screen = bool(settings.get("AUTO_ATTACH_IMAGES", False))
         auto_camera = bool(settings.get("ENABLE_CAMERA_CAPTURE", False))
 
+        backend = getattr(self, "_main_controller", None)
+
         def finish(frames: tuple[list[Any], list[Any]]) -> None:
-            if route_guard != getattr(self._view, "chat_history_guard", None):
+            if (not self.backend_ready or backend is not getattr(self, "_main_controller", None)
+                    or route_guard != getattr(self._view, "chat_history_guard", None)
+                    or character_id != self.current_character_id() or not edit.current()):
                 return
             screen_frames, camera_frames = frames
             self._finish_send_message(

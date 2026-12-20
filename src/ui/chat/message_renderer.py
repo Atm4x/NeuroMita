@@ -212,25 +212,41 @@ def _group_segments_by_target(segments: list) -> list:
     return groups
 
 
+def _card_dispatch(gui):
+    actions = gui.chat_message_actions
+    history_guard = getattr(gui, "history_guard", None)
+    if history_guard is None:
+        return actions.dispatch
+    origin = history_guard()
+
+    def dispatch(intent):
+        if (not actions.is_closed and origin is not None and history_guard() == origin
+                and (gui.actions_allowed is None or gui.actions_allowed())):
+            actions.dispatch(intent)
+
+    return dispatch
+
+
 def _connect_widget_signals(
     gui, widget: MessageWidget, message_id: str, character_id: str
 ):
     actions = gui.chat_message_actions
     if actions is None or actions.is_closed:
         raise RuntimeError("Chat message actions ViewModel is not attached")
+    dispatch = _card_dispatch(gui)
     widget._character_id = str(character_id or "")
 
     def on_delete(mid):
-        actions.dispatch(DeleteChatMessage(str(mid), str(character_id)))
+        dispatch(DeleteChatMessage(str(mid), str(character_id)))
 
     def on_edit(mid):
-        actions.dispatch(EditChatMessage(str(mid), str(character_id)))
+        dispatch(EditChatMessage(str(mid), str(character_id)))
 
     def on_regenerate(mid):
-        actions.dispatch(RegenerateChat(str(character_id)))
+        dispatch(RegenerateChat(str(character_id)))
 
     def on_retry(mid):
-        actions.dispatch(RetryLastChat(str(mid), str(character_id)))
+        dispatch(RetryLastChat(str(mid), str(character_id)))
 
     def on_regenerate_from(mid):
         from PyQt6.QtWidgets import (
@@ -275,10 +291,10 @@ def _connect_widget_signals(
         btn_row.addWidget(yes_btn)
         lay.addLayout(btn_row)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            actions.dispatch(RegenerateChatFrom(str(mid), str(character_id)))
+            dispatch(RegenerateChatFrom(str(mid), str(character_id)))
 
     def on_view_context(sample_id: str, initial_tab: str = "request"):
-        actions.dispatch(
+        dispatch(
             ViewChatSampleContext(str(sample_id or ""), str(initial_tab or "request"))
         )
 
@@ -338,6 +354,7 @@ def insert_message(
     scoped_edit=None,
     read_only_response_context=None,
 ):
+    dispatch = _card_dispatch(gui)
     chat_window = getattr(gui, "chat_window", None)
     if chat_window is None:
         return False
@@ -503,14 +520,14 @@ def insert_message(
         _think_blocks[gui._think_block_counter - 1] = _pending_struct_panel
 
     _ft_sample_id = sample_id
-    if role == "assistant" and not _ft_sample_id:
+    if role == "assistant" and not read_only and not _ft_sample_id:
         _ft_sample_id = _pop_sample_id_if_collecting(gui)
     context_id = context_snapshot_id or _ft_sample_id
     if _pending_struct_panel is not None and context_id:
-        _pending_struct_panel.set_response_context_action(lambda: gui.chat_message_actions.dispatch(
+        _pending_struct_panel.set_response_context_action(lambda: dispatch(
             ViewChatSampleContext(str(context_id), "response")
         ))
-    _show_rating_controls = role == "assistant" and _should_show_rating_controls(gui)
+    _show_rating_controls = not read_only and role == "assistant" and _should_show_rating_controls(gui)
 
     segments = (
         (structured_data.get("segments") or [])
@@ -557,7 +574,7 @@ def insert_message(
                 context_snapshot_id=context_snapshot_id,
                 message_id=message_id if is_last else None,
                 show_rating_controls=_show_rating_controls if is_last else False,
-                rating_callback=lambda sample_id, rating: gui.chat_message_actions.dispatch(
+                rating_callback=lambda sample_id, rating: dispatch(
                     RateChatSample(str(sample_id), int(rating))
                 ),
                 parent=chat_parent,
@@ -594,7 +611,7 @@ def insert_message(
             context_snapshot_id=context_snapshot_id,
             message_id=message_id,
             show_rating_controls=_show_rating_controls,
-            rating_callback=lambda sample_id, rating: gui.chat_message_actions.dispatch(
+            rating_callback=lambda sample_id, rating: dispatch(
                 RateChatSample(str(sample_id), int(rating))
             ),
             parent=chat_parent,
@@ -686,6 +703,7 @@ def discard_stream_slot(gui, stream_id="default") -> None:
 
 
 def prepare_stream_slot(gui, role="assistant", stream_id="default", speaker_name=""):
+    dispatch = _card_dispatch(gui)
     state = _stream_state(gui, stream_id, create=True)
     prev_role = state.get("role")
     font_size = _get_font_size(gui)
@@ -752,7 +770,7 @@ def prepare_stream_slot(gui, role="assistant", stream_id="default", speaker_name
         show_rating_controls=(
             role == "assistant" and _should_show_rating_controls(gui)
         ),
-        rating_callback=lambda sample_id, rating: gui.chat_message_actions.dispatch(
+        rating_callback=lambda sample_id, rating: dispatch(
             RateChatSample(str(sample_id), int(rating))
         ),
         parent=chat_parent,
@@ -802,6 +820,7 @@ def _finalize_streaming_think_block(gui, stream_id="default", *, state=None):
 
 
 def attach_structured_to_stream(gui, structured_data: dict, stream_id="default"):
+    dispatch = _card_dispatch(gui)
     mode = _struct_mode(gui)
     if _is_struct_off(mode):
         return
@@ -861,7 +880,7 @@ def attach_structured_to_stream(gui, structured_data: dict, stream_id="default")
                 max_bubble_width=max_bw,
                 sample_id=stream_sample_id if is_last else None,
                 show_rating_controls=(_should_show_rating_controls(gui) and is_last),
-                rating_callback=lambda sample_id, rating: gui.chat_message_actions.dispatch(
+                rating_callback=lambda sample_id, rating: dispatch(
                     RateChatSample(str(sample_id), int(rating))
                 ),
                 parent=chat_parent,
@@ -899,6 +918,7 @@ def finish_stream_slot(
     sample_id="",
     context_snapshot_id="",
 ):
+    dispatch = _card_dispatch(gui)
     key = str(stream_id or "default")
     states = _stream_states(gui)
     state = states.get(key)
@@ -918,7 +938,7 @@ def finish_stream_slot(
         context_id = context_snapshot_id or sample_id
         panel = state.get("structured_panel")
         if panel is not None and context_id:
-            panel.set_response_context_action(lambda: gui.chat_message_actions.dispatch(
+            panel.set_response_context_action(lambda: dispatch(
                 ViewChatSampleContext(str(context_id), "response")
             ))
         message_parts = [

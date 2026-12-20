@@ -17,11 +17,15 @@ class ChatRenderContext:
         character_name_getter: Callable[[], str],
         chat_message_actions: Any,
         chat_delegate: Any,
+        history_guard: Callable[[], Any] | None = None,
+        actions_allowed: Callable[[], bool] | None = None,
     ) -> None:
         self._settings_getter = settings_getter
         self._character_name_getter = character_name_getter
         self.chat_message_actions = chat_message_actions
         self.chat_delegate = chat_delegate
+        self.history_guard = history_guard
+        self.actions_allowed = actions_allowed
         self.chat_window = None
         self._chat_font_size = None
         self._think_block_widgets: dict[int, Any] = {}

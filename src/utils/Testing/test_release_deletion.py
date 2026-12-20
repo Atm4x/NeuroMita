@@ -20,6 +20,15 @@ from ui.windows.app_window_base import AppWindowBase
 from core.events import Events
 
 
+class SandboxWindow(SimpleNamespace):
+    chat_history_only = False
+    chat_scoped_sandbox_visible = False
+    _ambient_chat_events_allowed = AppWindowBase._ambient_chat_events_allowed
+    _history_payload_allowed = AppWindowBase._history_payload_allowed
+    _history_character_id = AppWindowBase._history_character_id
+    _render_history_entry = AppWindowBase._render_history_entry
+
+
 @pytest.fixture(scope="module")
 def app():
     return QApplication.instance() or QApplication([])
@@ -75,7 +84,7 @@ def test_delete_event_forgets_bubble_on_qt_thread_before_reload():
 
 def test_delete_clears_presentation_then_requests_history():
     calls = []
-    window = SimpleNamespace(_shell_actions=SimpleNamespace(current_character_id=lambda: "Crazy"),
+    window = SandboxWindow(_shell_actions=SimpleNamespace(current_character_id=lambda: "Crazy"),
         _chat_presentation=SimpleNamespace(forget_message=lambda **kw: calls.append(("forget", kw))),
         load_chat_history=lambda: calls.append(("reload", {})))
     AppWindowBase._on_chat_message_deleted(window, {"deleted_message_id": "in:failed", "character_id": "Crazy"})
@@ -125,7 +134,7 @@ def test_deletion_removes_only_target_widgets_without_waiting_for_active_stream(
     coordinator.begin_stream("other-request", character_id="Crazy")
     coordinator.mark_stream_mounted("other-request")
     loads = []
-    window = SimpleNamespace(chat_window=chat, _chat_presentation=coordinator,
+    window = SandboxWindow(chat_window=chat, _chat_presentation=coordinator,
         _shell_actions=SimpleNamespace(current_character_id=lambda: "Crazy"), load_chat_history=lambda: loads.append(True))
     AppWindowBase._on_chat_message_deleted(window, {"deleted_message_id": "in:failed", "character_id": "Crazy"})
     assert chat._messages == [other, stream]
@@ -150,7 +159,7 @@ def test_stale_history_row_is_not_rendered_after_deletion():
 def test_prepended_history_row_is_not_rendered_after_deletion():
     coordinator = ChatPresentationCoordinator()
     coordinator.forget_message(message_id="in:failed", character_id="Crazy")
-    window = SimpleNamespace(chat_window=SimpleNamespace(verticalScrollBar=lambda: Mock()), _chat_presentation=coordinator,
+    window = SandboxWindow(chat_window=SimpleNamespace(verticalScrollBar=lambda: Mock()), _chat_presentation=coordinator,
         _shell_actions=SimpleNamespace(current_character_id=lambda: "Crazy"), _chat_render_context=Mock())
     with patch("ui.windows.app_window_base.message_renderer.insert_message") as insert, \
          patch("ui.windows.app_window_base.QTimer.singleShot"):

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from controllers.gui.intent_view_model import IntentViewModel
-from services.desktop_access import desktop_hardcore_selected
+from services.desktop_access import desktop_hardcore_selected, desktop_revision
 from ui.chat.message_actions_presentation import (
     DeleteChatMessage,
     EditChatMessage,
@@ -96,13 +96,15 @@ class ChatMessageActionsViewModel(IntentViewModel[_ChatMessageActionsState]):
             self._finetune.update_rating(intent.sample_id, intent.rating)
             return
         if isinstance(intent, ViewChatSampleContext):
+            revision = desktop_revision()
             self.run_latest(
                 "chat-sample-context",
                 lambda: self._load_context(intent.sample_id, exact_only=scoped_context),
-                lambda result: self._emit_context_result(result, intent.initial_tab, intent.history_guard),
+                lambda result: self._emit_context_result(result, intent.initial_tab, intent.history_guard)
+                if revision == desktop_revision() else None,
                 lambda error: self.emit_effect(
                     ShowChatSampleContextError(format_exception(error), history_guard=intent.history_guard)
-                ),
+                ) if revision == desktop_revision() else None,
             )
 
     def _load_context(self, sample_id: str, *, exact_only: bool = False) -> tuple[dict[str, Any] | None, bool]:

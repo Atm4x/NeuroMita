@@ -9,7 +9,7 @@ from core.events import Events, get_event_bus
 from core.services import services
 from core.state_barrier import StateUnavailable
 from domain.timeline.errors import TimelineError
-from services.desktop_access import desktop_hardcore_selected, desktop_sandbox_scope_current
+from services.desktop_access import desktop_hardcore_selected, desktop_revision, desktop_sandbox_scope_current
 from services.unity_sessions import HardcoreActorMemory, UnitySessions
 from ui.widgets.character_state_presentation import (
     CharacterParamState,
@@ -50,7 +50,8 @@ class CharacterStateViewModel(IntentViewModel[CharacterStatePanelState]):
     def refresh(self, *, rebuild: bool = False) -> None:
         source = self._source
         revision = self._source_revision
-        if not source.enabled:
+        origin = desktop_revision()
+        if not source.enabled or (source.profile_id and (not origin or origin[:2] != (source.profile_id, source.selection))):
             return
         self._rebuild_requested = self._rebuild_requested or bool(rebuild)
         if not self.state.loading:
@@ -58,7 +59,7 @@ class CharacterStateViewModel(IntentViewModel[CharacterStatePanelState]):
         self.run_coalesced(
             "character-state-refresh",
             lambda: self._build_source_snapshot(source),
-            lambda result: self._apply_source_snapshot(revision, result),
+            lambda result: self._apply_source_snapshot(revision, result) if origin == desktop_revision() else None,
             lambda _error: self.update_state(loading=False) if revision == self._source_revision else None,
         )
 

@@ -51,3 +51,4 @@ class SelectCharacterStateSource(UiIntent):
     selection: TimelineSelection | None = None
     hardcore_owner: str | None = None
     hardcore_branch_id: str = ""
+    profile_id: str = ""

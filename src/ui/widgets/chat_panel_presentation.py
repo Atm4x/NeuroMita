@@ -48,6 +48,7 @@ class ChatPanelState:
     sandbox_history_characters: tuple[str, ...] = ()
     sandbox_all: bool = False
     session_selection: TimelineSelection | None = None
+    profile_id: str = ""
     mode_revision: int = 0
     hardcore_transcript: tuple[HardcoreTranscriptRow, ...] = ()
     hardcore_roster: tuple[tuple[str, str], ...] = ()

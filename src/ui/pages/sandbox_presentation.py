@@ -102,6 +102,7 @@ class SandboxHistoryPerspectiveChanged(UiIntent):
     hardcore_branch_id: str = ""
     selection: TimelineSelection | None = None
     hardcore_roster: tuple[tuple[str, str], ...] = ()
+    profile_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)

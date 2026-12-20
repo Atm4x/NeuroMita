@@ -21,7 +21,7 @@ from services.contracts import (
     SpeechService,
 )
 from services.unity_sessions import UnitySessions
-from services.desktop_access import desktop_hardcore_selected, desktop_history_only
+from services.desktop_access import desktop_hardcore_selected, desktop_history_only, desktop_revision
 from ui.widgets.chat_panel_presentation import (
     ChatHardcorePageRequested,
     ChatHistorySelected,
@@ -48,7 +48,10 @@ from utils import _
 
 class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
     def __init__(self, *, host: Any, backend_ready: Callable[[], bool], parent=None) -> None:
+        sessions = services().get_optional(UnitySessions)
         super().__init__(ChatPanelState(
+            profile_id=sessions.desktop_profile_id if sessions else "",
+            session_selection=sessions.runtime.selection if sessions else None,
             hardcore_active=desktop_hardcore_selected(),
             hardcore_live=desktop_history_only(),
         ), parent)
@@ -156,7 +159,10 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         if isinstance(intent, ChatHardcoreReplyContextRequested):
             self._open_hardcore_reply_context(intent.ref)
             return
-        if self.state.read_only or desktop_history_only():
+        sessions = services().get_optional(UnitySessions)
+        if (self.state.read_only or desktop_history_only()
+                or self.state.profile_id != (sessions.desktop_profile_id if sessions else "")
+                or sessions is not None and self.state.session_selection != sessions.runtime.selection):
             return
         if isinstance(intent, ChatMicrophoneToggled):
             if not self.state.show_scoped_sandbox:
@@ -219,13 +225,16 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             speech.release_radio_capture(self._capture_session)
 
     def _set_history_view(self, active: bool, selected: bool | None = None) -> None:
+        sessions = services().get_optional(UnitySessions)
+        profile = sessions.desktop_profile_id if sessions else ""
+        changed = profile != self.state.profile_id
         live = desktop_history_only()
-        if (active or selected) and not self.state.read_only:
+        if (active or selected or changed) and not self.state.read_only:
             self._release_history_capture()
         self._sandbox_exit_target = ""
         self._hardcore_revision = None
         characters = self.state.sandbox_history_characters
-        character = self.state.sandbox_history_character
+        character = "" if changed else self.state.sandbox_history_character
         registry = services().get_optional(CharacterRegistry)
         if registry is not None:
             characters = tuple(str(cid) for cid in registry.all_ids())
@@ -235,7 +244,12 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         self.update_state(
             hardcore_active=active,
             hardcore_live=live,
-            hardcore_selected=selected,
+            hardcore_selected=selected, profile_id=profile,
+            session_selection=sessions.runtime.selection if sessions else None,
+            sandbox_all=False if changed else self.state.sandbox_all,
+            has_text=False if changed else self.state.has_text,
+            staged_count=0 if changed else self.state.staged_count,
+            can_send=False if changed else self.state.can_send,
             sandbox_history_characters=characters,
             sandbox_history_character=character,
             mode_revision=self.state.mode_revision + 1,
@@ -250,7 +264,13 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         sessions = services().get_optional(UnitySessions)
         selection = sessions.runtime.selection if sessions is not None else None
         previous_selection = self.state.session_selection
-        if active != self.state.hardcore_active:
+        profile = sessions.desktop_profile_id if sessions else ""
+        if profile != self.state.profile_id:
+            first_binding = previous_selection is None
+            self._set_history_view(active)
+            if not first_binding:
+                self.refresh()
+        elif active != self.state.hardcore_active:
             self._set_history_view(active)
         elif live != self.state.hardcore_live:
             self._set_history_view(active, self.state.hardcore_selected)
@@ -260,8 +280,6 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             registry = services().get_optional(CharacterRegistry)
             if registry is not None and registry.all_ids():
                 self._set_history_view(active, self.state.hardcore_selected)
-        if selection != previous_selection:
-            self.update_state(session_selection=selection)
         if not self.state.show_hardcore:
             return
         transcript = not active
@@ -273,8 +291,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         revision = self._hardcore_revision
 
         def worker():
-            sessions = services().get_optional(UnitySessions)
-            if sessions is None:
+            if sessions is None or services().get_optional(UnitySessions) is not sessions:
                 return False, None, HardcoreTranscriptPage(), ()
             return sessions.desktop_hardcore_view(
                 transcript=transcript, known_revision=None if loading_older else revision,
@@ -282,6 +299,8 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             )
 
         def applied(result):
+            if services().get_optional(UnitySessions) is not sessions:
+                return
             active, new_revision, page, roster = result
             if (mode_revision, owner_id, cursor, navigation_revision, loading_older) != (
                 self.state.mode_revision,
@@ -291,7 +310,6 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
                 return
             if active != desktop_hardcore_selected():
                 return
-            sessions = services().get_optional(UnitySessions)
             if sessions is not None and not sessions.desktop_hardcore_revision_current(
                 new_revision, transcript=transcript,
             ):
@@ -333,8 +351,10 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         mode_revision = self.state.mode_revision
         navigation_revision = self.state.hardcore_navigation_revision
 
+        revision = desktop_revision()
+
         def still_visible():
-            return (self.state.show_hardcore and self.state.mode_revision == mode_revision
+            return (revision == desktop_revision() and self.state.show_hardcore and self.state.mode_revision == mode_revision
                     and transcript != desktop_hardcore_selected()
                     and self.state.hardcore_navigation_revision == navigation_revision
                     and self.state.hardcore_owner == owner
@@ -364,6 +384,8 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         self.run_latest("hardcore-reply-context", worker, applied, lambda _error: applied(None))
 
     def refresh(self) -> None:
+        revision = desktop_revision()
+
         def worker():
             registry = use(CharacterRegistry)
             character_id = str(registry.current_id() or "")
@@ -378,6 +400,8 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             )
 
         def applied(payload) -> None:
+            if revision != desktop_revision():
+                return
             character_id, reason, backend_ready, active_count, characters = payload
             warning, category = reason if reason is not None else ("", "api")
             state = self.state
@@ -493,6 +517,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         if not normalized:
             return
         mode_revision = self.state.mode_revision
+        revision = desktop_revision()
 
         def worker() -> tuple[bytes, ...]:
             import os
@@ -551,16 +576,18 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
                 images.append(payload)
             return tuple(images)
 
+        def current():
+            return self.state.mode_revision == mode_revision and revision == desktop_revision()
+
         self.run_exclusive(
             "chat-stage-files",
             worker,
-            lambda images: self._stage_images(images) if self.state.mode_revision == mode_revision else None,
-            lambda error: self.emit_effect(ChatShowError("Images", format_exception(error)))
-            if self.state.mode_revision == mode_revision else None,
+            lambda images: self._stage_images(images) if current() else None,
+            lambda error: self.emit_effect(ChatShowError("Images", format_exception(error))) if current() else None,
         )
 
     def _stage_images(self, images: tuple[bytes, ...]) -> None:
-        if self.state.read_only or desktop_history_only():
+        if self.state.read_only or self.state.show_scoped_sandbox or desktop_hardcore_selected():
             return
         normalized = tuple(bytes(item) for item in images if item)
         if not normalized:
@@ -572,6 +599,7 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
         self.emit_effect(ChatImagesStaged(normalized))
 
     def _capture_screen(self) -> None:
+        revision = desktop_revision()
         mode_revision = self.state.mode_revision
 
         def worker() -> tuple[bytes, ...]:
@@ -584,7 +612,8 @@ class ChatPanelViewModel(IntentViewModel[ChatPanelState]):
             return tuple(bytes(frame) for frame in frames if frame)
 
         def applied(images: tuple[bytes, ...]) -> None:
-            if self.state.mode_revision != mode_revision or self.state.read_only or desktop_history_only():
+            if (self.state.mode_revision != mode_revision or self.state.read_only
+                    or revision != desktop_revision() or desktop_hardcore_selected()):
                 return
             if not images:
                 self.emit_effect(

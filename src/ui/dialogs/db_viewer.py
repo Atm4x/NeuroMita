@@ -118,6 +118,11 @@ class _PrettySqlTableModel(QSqlTableModel):
             pass
         return False
 
+    def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
+        if not self.parent().edit_access.current():
+            return False
+        return bool(self.parent().edit_access.run(super().setData, index, value, role))
+
     def flags(self, index):
         f = super().flags(index)
         if index.isValid() and self._is_blob_column(index.column()):
@@ -239,6 +244,7 @@ class _AdvancedTablePage(QWidget):
     def __init__(self, parent: QWidget, *, db: QSqlDatabase, table_name: str, character_id: Optional[str] = None):
         super().__init__(parent)
         self.db = db
+        self.edit_access = parent.edit_access
         self.table_name = table_name
         self.character_id = character_id
 
@@ -805,12 +811,14 @@ class _AdvancedTablePage(QWidget):
             menu.addAction(act_copy)
 
             act_batch = QAction(_('Массовое редактирование "{col}"', 'Batch Edit "{col}"').format(col=col_name), self)
+            act_batch.setEnabled(self.edit_access.current())
             act_batch.triggered.connect(lambda: self._batch_edit(index))
             menu.addAction(act_batch)
 
             menu.addSeparator()
 
         act_delete = QAction(_("Удалить выбранные строки", "Delete Selected Rows"), self)
+        act_delete.setEnabled(self.edit_access.current())
         act_delete.triggered.connect(self._delete_selected_rows)
         menu.addAction(act_delete)
 
@@ -921,7 +929,7 @@ class _AdvancedTablePage(QWidget):
         raw = self.model.data(index, Qt.ItemDataRole.EditRole)
         text = "" if raw is None else str(raw)
 
-        editable = bool(self.model.flags(index) & Qt.ItemFlag.ItemIsEditable)
+        editable = self.edit_access.current() and bool(self.model.flags(index) & Qt.ItemFlag.ItemIsEditable)
 
         dlg = QDialog(self)
         dlg.setWindowTitle(f"{self.table_name}.{col_name} (row {index.row() + 1})")
@@ -953,6 +961,9 @@ class _AdvancedTablePage(QWidget):
 
         if editable and btn_save is not None:
             def do_save() -> None:
+                if not self.edit_access.current():
+                    dlg.reject()
+                    return
                 new_val = editor.toPlainText()
                 col_name_save = str(self.model.headerData(index.column(), Qt.Orientation.Horizontal) or "")
                 if not col_name_save:
@@ -971,7 +982,7 @@ class _AdvancedTablePage(QWidget):
                     q.prepare(f'UPDATE "{self.table_name}" SET "{col_name_save}" = ? WHERE id = ?')
                     q.addBindValue(new_val)
                     q.addBindValue(pk)
-                    if not q.exec():
+                    if not self.edit_access.run(q.exec):
                         err = q.lastError().text()
                         logger.error(f"DB Viewer: cell save failed for '{self.table_name}.{col_name_save}': {format_exception(err)}")
                         QMessageBox.critical(self, _("Ошибка сохранения", "Save Failed"), _("Не удалось сохранить изменения:\n{err}", "Failed to commit change:\n{err}").format(err=format_exception(err)))
@@ -989,6 +1000,8 @@ class _AdvancedTablePage(QWidget):
         dlg.exec()
 
     def _delete_selected_rows(self) -> None:
+        if not self.edit_access.current():
+            return
         rows = self._selected_row_numbers()
         if not rows:
             return
@@ -1000,7 +1013,7 @@ class _AdvancedTablePage(QWidget):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if resp != QMessageBox.StandardButton.Yes:
+        if resp != QMessageBox.StandardButton.Yes or not self.edit_access.current():
             return
 
         # Collect IDs first, then write via direct SQL (same reason as batch edit:
@@ -1020,7 +1033,7 @@ class _AdvancedTablePage(QWidget):
             ids_literal = ",".join(str(int(pk)) for pk in row_ids)
             db = self.model.database()
             q = QSqlQuery(db)
-            if not q.exec(f'DELETE FROM "{self.table_name}" WHERE id IN ({ids_literal})'):
+            if not self.edit_access.run(q.exec, f'DELETE FROM "{self.table_name}" WHERE id IN ({ids_literal})'):
                 err = q.lastError().text()
                 logger.error(f"DB Viewer: delete failed on '{self.table_name}': {format_exception(err)}")
                 QMessageBox.critical(self, _("Ошибка удаления", "Delete Failed"), _("Не удалось удалить строки:\n{err}", "Failed to delete rows:\n{err}").format(err=format_exception(err)))
@@ -1033,7 +1046,7 @@ class _AdvancedTablePage(QWidget):
         self.refresh()
 
     def _batch_edit(self, clicked_index) -> None:
-        if not clicked_index.isValid():
+        if not self.edit_access.current() or not clicked_index.isValid():
             return
 
         col = clicked_index.column()
@@ -1058,7 +1071,7 @@ class _AdvancedTablePage(QWidget):
             _('Установить "{col}" для {count} выбранных строк:', 'Set "{col}" for {count} selected row(s):').format(col=col_name, count=len(rows)),
             text=str(current_val),
         )
-        if not ok:
+        if not ok or not self.edit_access.current():
             return
 
         # Collect primary key values for selected rows (avoids QSqlTableModel.submitAll()
@@ -1082,7 +1095,7 @@ class _AdvancedTablePage(QWidget):
             q = QSqlQuery(db)
             q.prepare(f'UPDATE "{self.table_name}" SET "{col_name}" = ? WHERE id IN ({ids_literal})')
             q.addBindValue(new_val)
-            if not q.exec():
+            if not self.edit_access.run(q.exec):
                 err = q.lastError().text()
                 logger.error(f"DB Viewer: direct UPDATE failed for batch edit '{self.table_name}.{col_name}': {format_exception(err)}")
                 QMessageBox.critical(self, _("Ошибка редактирования", "Batch Edit Failed"), _("Не удалось сохранить изменения:\n{err}", "Failed to commit changes:\n{err}").format(err=format_exception(err)))
@@ -1134,6 +1147,7 @@ class _ImageDescriptionsPage(QWidget):
     def __init__(self, parent: QWidget, *, db: QSqlDatabase, character_id: Optional[str] = None):
         super().__init__(parent)
         self.db = db
+        self.edit_access = parent.edit_access
         self.character_id = character_id
 
         root = QVBoxLayout(self)
@@ -1339,6 +1353,7 @@ class _ImageDescriptionsPage(QWidget):
                                  "Description (saved as 'manual' variant):")))
         editor = QPlainTextEdit(dlg)
         editor.setPlainText(current_desc)
+        editor.setReadOnly(not self.edit_access.current())
         editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         root.addWidget(editor, 1)
 
@@ -1351,8 +1366,12 @@ class _ImageDescriptionsPage(QWidget):
         root.addLayout(btn_row)
 
         btn_cancel.clicked.connect(dlg.reject)
+        btn_save.setEnabled(not editor.isReadOnly())
 
         def do_save() -> None:
+            if not self.edit_access.current():
+                dlg.reject()
+                return
             new_desc = editor.toPlainText().strip()
 
             # Fetch current meta_data from DB
@@ -1388,7 +1407,7 @@ class _ImageDescriptionsPage(QWidget):
             q_upd.prepare("UPDATE history SET meta_data = ? WHERE id = ?")
             q_upd.addBindValue(new_meta_json)
             q_upd.addBindValue(int(row_id))
-            if not q_upd.exec():
+            if not self.edit_access.run(q_upd.exec):
                 err = q_upd.lastError().text()
                 logger.error(f"[ImageDescriptionsPage] meta_data update failed: {format_exception(err)}")
                 QMessageBox.critical(dlg,
@@ -1477,7 +1496,7 @@ class DbViewerDialog(QDialog):
     - BLOB (embedding) rendered as a status icon instead of bytes
     """
 
-    def __init__(self, parent=None, character_id: Optional[str] = None):
+    def __init__(self, parent=None, character_id: Optional[str] = None, *, edit_factory):
         super().__init__(parent)
         self.setWindowTitle(_("Просмотрщик базы данных (World.db)", "Advanced Database Viewer (World.db)"))
         self.resize(1200, 740)
@@ -1490,6 +1509,7 @@ class DbViewerDialog(QDialog):
         )
         self.character_id = character_id
 
+        self.edit_access = edit_factory()
         self._connection_name = f"db_viewer_connection_{id(self)}"
         self.db = self._init_sql_connection()
 
@@ -1614,11 +1634,13 @@ class DbViewerDialog(QDialog):
             pass
 
     def _init_sql_connection(self) -> QSqlDatabase:
-        db_path = os.path.join("Histories", "world.db")
+        db_path = str(self.edit_access.directory / "world.db")
 
         db = QSqlDatabase.addDatabase("QSQLITE", self._connection_name)
         db.setDatabaseName(db_path)
-        db.setConnectOptions("QSQLITE_BUSY_TIMEOUT=5000")
+        writable = self.edit_access.current()
+        options = "QSQLITE_BUSY_TIMEOUT=5000"
+        db.setConnectOptions(options if writable else options + ";QSQLITE_OPEN_READONLY")
 
         if not db.open():
             err = db.lastError().text()
@@ -1630,7 +1652,8 @@ class DbViewerDialog(QDialog):
             return db
 
         try:
-            db.exec("PRAGMA journal_mode=WAL;")
+            if writable:
+                db.exec("PRAGMA journal_mode=WAL;")
             db.exec("PRAGMA busy_timeout = 5000;")
         except Exception as e:
             logger.error(f"DB Viewer: failed to apply PRAGMAs via Qt connection: {format_exception(e)}", exc_info=True)

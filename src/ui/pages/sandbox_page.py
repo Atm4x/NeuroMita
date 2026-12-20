@@ -760,7 +760,7 @@ class SandboxPage(QWidget):
         )
         hardcore_owner = state.hardcore_owner if state.show_hardcore else None
         template = dict(state.hardcore_roster).get(hardcore_owner, "") if state.show_hardcore else scoped_character
-        source = (state.read_only, scoped_character, state.session_selection,
+        source = (state.profile_id, state.read_only, scoped_character, state.session_selection,
                   hardcore_owner, state.hardcore_projection_id, state.hardcore_roster,
                   state.sandbox_history_characters if state.show_scoped_sandbox else ())
         if source != self._inspector_source:
@@ -769,10 +769,10 @@ class SandboxPage(QWidget):
             self._inspector_source = source
             self._view_model.dispatch(SandboxHistoryPerspectiveChanged(
                 template, state.read_only, hardcore_owner, state.hardcore_projection_id,
-                state.session_selection, state.hardcore_roster if state.show_hardcore else (),
+                state.session_selection, state.hardcore_roster if state.show_hardcore else (), state.profile_id,
             ))
             self._character_state_view_model.dispatch(SelectCharacterStateSource(
-                True, scoped_character, state.session_selection, hardcore_owner, state.hardcore_projection_id,
+                True, scoped_character, state.session_selection, hardcore_owner, state.hardcore_projection_id, state.profile_id,
             ))
             self._render_character_selector(self._state)
             self._refresh_debug_summary()
@@ -2322,6 +2322,7 @@ class SandboxPage(QWidget):
         char_id = self._get_current_character_id()
         if not char_id:
             return
+        source = self._inspector_source
         reply = QMessageBox.question(
             self,
             _("Сбросить персонажа", "Reset character"),
@@ -2332,7 +2333,8 @@ class SandboxPage(QWidget):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if reply != QMessageBox.StandardButton.Yes:
+        if (reply != QMessageBox.StandardButton.Yes or source != self._inspector_source
+                or self._view_model.history_only() or char_id != self._get_current_character_id()):
             return
         self._view_model.dispatch(SandboxClearHistoryRequested(char_id))
 

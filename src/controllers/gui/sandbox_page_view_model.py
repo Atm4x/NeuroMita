@@ -12,7 +12,7 @@ from core.state_barrier import StateUnavailable
 from domain.timeline.errors import TimelineError
 from main_logger import logger
 from services.contracts import SettingsService
-from services.desktop_access import desktop_hardcore_selected, desktop_history_only, desktop_sandbox_scope_current
+from services.desktop_access import desktop_revision, desktop_hardcore_selected, desktop_history_only, desktop_sandbox_scope_current
 from services.unity_sessions import UnitySessions
 from core.services import services, use
 from ui.pages.sandbox_presentation import (
@@ -83,6 +83,7 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
             parent,
         )
         self._request_started_at: float | None = None
+        self._request_revision = None
         self._history_perspective = SandboxHistoryPerspectiveChanged(None)
         self._selector_revision = 0
 
@@ -168,7 +169,17 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
             return
 
     def history_only(self) -> bool:
-        return self._history_perspective.read_only or desktop_history_only()
+        source = self._history_perspective
+        return (source.read_only or desktop_history_only()
+                or bool(source.profile_id and not self._source_current()))
+
+    def _source_current(self):
+        source = self._history_perspective
+        revision = desktop_revision()
+        return bool(revision and revision[:2] == (source.profile_id, source.selection))
+
+    def _current_revision(self):
+        return self._selector_revision, desktop_revision()
 
     def game_link_connected(self) -> bool:
         """Живое состояние TCP-связи с модом — для начального заполнения строки
@@ -199,7 +210,7 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
 
     def refresh_selectors(self) -> None:
         selected = self._history_perspective.character_id
-        revision = self._selector_revision
+        revision = self._current_revision()
         self._update(selectors_loading=True, error=None)
 
         def worker() -> dict[str, Any]:
@@ -235,11 +246,11 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
             }
 
         def applied(payload: dict[str, Any]) -> None:
-            if revision == self._selector_revision:
+            if revision == self._current_revision():
                 self._update(selectors_loading=False, error=None, **payload)
 
         def failed(error: Exception) -> None:
-            if revision != self._selector_revision:
+            if revision != self._current_revision():
                 return
             self._update(selectors_loading=False, error=format_exception(error))
             self.emit_effect(SandboxShowError("Sandbox", format_exception(error)))
@@ -263,7 +274,7 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
 
     def refresh_memory(self) -> None:
         source = self._history_perspective
-        revision = self._selector_revision
+        revision = self._current_revision()
         scoped = source.character_id is not None
         if not scoped and desktop_hardcore_selected():
             return
@@ -292,7 +303,7 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
             )
 
         def applied(raw: dict[str, Any]) -> None:
-            if revision != self._selector_revision:
+            if revision != self._current_revision():
                 return
             effective = raw.get("effective_history")
             memory = SandboxMemoryState(
@@ -315,7 +326,7 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
             self._update(memory=memory)
 
         def failed(error: Exception) -> None:
-            if revision == self._selector_revision:
+            if revision == self._current_revision():
                 self._update(memory=replace(self.state.memory, loading=False), error=format_exception(error))
 
         self.run_coalesced("sandbox-memory", worker, applied, failed)
@@ -323,7 +334,7 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
     def refresh_budget(self) -> None:
         if self._history_perspective.character_id is not None or desktop_hardcore_selected():
             return
-        revision = self._selector_revision
+        revision = self._current_revision()
         self._update(budget=replace(self.state.budget, loading=True))
 
         def worker() -> SandboxBudgetState:
@@ -341,10 +352,10 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
         self.run_coalesced(
             "sandbox-budget",
             worker,
-            lambda value: self._update(budget=value) if revision == self._selector_revision else None,
+            lambda value: self._update(budget=value) if revision == self._current_revision() else None,
             lambda error: self._update(
                 budget=replace(self.state.budget, loading=False), error=format_exception(error)
-            ) if revision == self._selector_revision else None,
+            ) if revision == self._current_revision() else None,
         )
 
     def _refresh_section(self, section: str) -> None:
@@ -364,7 +375,7 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
         source = self._history_perspective
         if source.character_id is None:
             return
-        revision = self._selector_revision
+        revision = self._current_revision()
 
         def worker():
             sessions = services().get_optional(UnitySessions)
@@ -384,7 +395,7 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
                 return None
 
         def applied(result):
-            if revision != self._selector_revision:
+            if revision != self._current_revision():
                 return
             scope, data = result or (None, None)
             data = data or {}
@@ -494,7 +505,7 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
         if self._history_perspective.character_id is not None or desktop_hardcore_selected():
             return
         self._request_started_at = time.perf_counter()
-        revision = self._selector_revision
+        revision = self._request_revision = self._current_revision()
         self._post_ui(
             lambda: self._update(
                 last_request=replace(
@@ -503,7 +514,7 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
                     error="",
                     model_name=self._controller.current_model_name(),
                 )
-            ) if revision == self._selector_revision else None
+            ) if revision == self._current_revision() else None
         )
 
     def _on_model_succeeded(self, event: Any) -> None:
@@ -535,9 +546,10 @@ class SandboxPageViewModel(IntentViewModel[SandboxState]):
         started = self._request_started_at
         latency = time.perf_counter() - started if started is not None else None
         self._request_started_at = None
+        revision, self._request_revision = self._request_revision, None
 
         def apply() -> None:
-            if self._history_perspective.character_id is not None or desktop_hardcore_selected():
+            if revision != self._current_revision() or self._history_perspective.character_id is not None or desktop_hardcore_selected():
                 self.refresh_last_request()
                 return
             self._update(

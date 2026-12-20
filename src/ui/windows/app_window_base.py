@@ -236,6 +236,8 @@ class AppWindowBase(QMainWindow):
             character_name_getter=self._get_character_name,
             chat_message_actions=self._chat_message_actions,
             chat_delegate=self.chat_delegate,
+            history_guard=lambda: self.chat_history_guard,
+            actions_allowed=self._ambient_chat_events_allowed,
         )
         self._ensure_settings_animation()
 
@@ -513,8 +515,8 @@ class AppWindowBase(QMainWindow):
         self._desktop_sandbox_pending = None
         if self._sandbox_context_dialog is not None:
             self._sandbox_context_dialog.reject()
-        if read_only:
-            self._voice_autosend_timer.stop()
+        self._voice_autosend_timer.stop()
+        self._voice_autosend_guard = None
 
     def bind_sandbox_page(self, page) -> None:
         """Bind the composed Sandbox surface for legacy controller adapters."""
@@ -1604,7 +1606,7 @@ class AppWindowBase(QMainWindow):
             self.loading_popup.close()
 
     def _on_clear_user_input(self):
-        if self.user_entry:
+        if self.user_entry and self._ambient_chat_events_allowed():
             self.user_entry.clear()
 
     def _on_insert_user_input(self, data: dict):
@@ -1622,6 +1624,7 @@ class AppWindowBase(QMainWindow):
         # а всё, что в нём лежит, включая напечатанное руками.
         delay = float(data.get("autosend_after") or 0.0)
         if delay > 0:
+            self._voice_autosend_guard = self.chat_history_guard
             self._voice_autosend_timer.start(int(delay * 1000))
         else:
             self._voice_autosend_timer.stop()
@@ -1634,7 +1637,7 @@ class AppWindowBase(QMainWindow):
             self._voice_autosend_timer.start()
 
     def _on_voice_autosend_timeout(self):
-        if not self._ambient_chat_events_allowed():
+        if not self._ambient_chat_events_allowed() or self._voice_autosend_guard != self.chat_history_guard:
             return
         if not self.user_entry or not self.user_entry.toPlainText().strip():
             return
@@ -1702,6 +1705,7 @@ class AppWindowBase(QMainWindow):
         if self.chat_history_only:
             return
         character_id = self._get_current_character_id_for_debug()
+        guard = self.chat_history_guard
         start_dir = self._shell_actions.snapshot_start_directory(character_id)
 
         # QFileDialog must run in the main thread — do it here in the View
@@ -1711,7 +1715,8 @@ class AppWindowBase(QMainWindow):
             start_dir,
             "JSON files (*.json)",
         )
-        if not file_path:
+        if (not file_path or not self._ambient_chat_events_allowed() or guard != self.chat_history_guard
+                or character_id != self._get_current_character_id_for_debug()):
             return
 
         logger.info(f"[Debug] Отправляем Event LOAD_SNAPSHOT для {file_path}")
@@ -2024,6 +2029,7 @@ class AppWindowBase(QMainWindow):
                 return
             self._desktop_sandbox_pending = None
             if (self.chat_history_only or payload["desktop_chat_guard"] != self.chat_history_guard
+                    or not self._shell_actions.sandbox_scope_current(payload.get("desktop_scope"))
                     or str(payload.get("character_id") or "") != self._history_character_id()):
                 return
             if payload.get("desktop_error"):

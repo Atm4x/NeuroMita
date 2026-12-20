@@ -4,6 +4,7 @@ from core.error_utils import format_exception
 import os
 import weakref
 from collections.abc import Mapping
+from functools import partial
 
 from PyQt6.QtWidgets import QMessageBox, QDialog
 from PyQt6.QtCore import QUrl, Qt, QTimer
@@ -17,10 +18,11 @@ from core.events import get_event_bus, Events
 from core.services import services, use
 from services.contracts import ApiPresetService, CharacterRegistry
 from managers.prompt_catalogue_manager import list_prompt_sets, read_info_json
+from services.desktop_access import DesktopEdit
 from utils.history_migration import migrate_character_history
 from utils.migrate_json_to_sqlite import migrate as run_json_migration
 from utils.migrate_tags_to_structured_in_db import migrate as run_tags_to_structured_migration
-from ui.dialogs.db_viewer import DbViewerDialog
+from ui.dialogs.db_viewer import DbViewerDialog as DatabaseViewer
 from PyQt6.QtWidgets import QProgressDialog,QFileDialog
 from ui.dialogs.db_export_dialog import DbExportDialog
 from controllers.gui.async_runner import dispatch_to_gui
@@ -33,6 +35,8 @@ from controllers.gui.settings_data_prefetch import (
 
 from ui.character_names import character_display_name
 from presets.character_provider import CURRENT_PRESET_ID, character_provider_choices, provider_preset_id
+
+DbViewerDialog = partial(DatabaseViewer, edit_factory=DesktopEdit.capture)
 
 _CHARACTER_PROVIDER_OPTIONS = "character_provider_options"
 _CURRENT_PROVIDER_ITEM = ("Текущий", "Current", CURRENT_PRESET_ID)
@@ -816,6 +820,9 @@ def change_character_actions(gui, character_id=None):
 
 
 def apply_prompt_set(gui, force_apply=True):
+    edit = DesktopEdit.capture()
+    if not edit.allowed:
+        return
     if not hasattr(gui, 'prompt_pack_combobox'):
         return
 
@@ -831,7 +838,7 @@ def apply_prompt_set(gui, force_apply=True):
             _("Применить набор промптов?", "Apply prompt set?"),
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel
         )
-        if reply == QMessageBox.StandardButton.Cancel:
+        if reply == QMessageBox.StandardButton.Cancel or not edit.current():
             return
 
     gui.settings.set(_prompt_set_key(character_id), set_name)
@@ -893,6 +900,9 @@ def open_character_history_folder(gui):
 
 def purge_deleted_data(gui):
     """Physically delete is_deleted=1 records for ALL characters, with JSON backup."""
+    edit = DesktopEdit.capture()
+    if not edit.allowed:
+        return
     import os
     from managers.character_resource_manager import get_character_resource_manager
     from managers.database_manager import DatabaseManager
@@ -919,7 +929,7 @@ def purge_deleted_data(gui):
         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         QMessageBox.StandardButton.No,
     )
-    if reply != QMessageBox.StandardButton.Yes:
+    if reply != QMessageBox.StandardButton.Yes or not edit.current():
         return
 
     total_memories = 0
@@ -971,6 +981,9 @@ def purge_deleted_data(gui):
 
 
 def clear_history(gui):
+    edit = DesktopEdit.capture()
+    if not edit.allowed:
+        return
     char_id = _selected_character_id(gui)
     if not char_id:
         QMessageBox.information(gui, _("Информация", "Information"),
@@ -982,25 +995,31 @@ def clear_history(gui):
              "Clear history for character '{name}'? This action cannot be undone.").format(name=char_id)
     reply = QMessageBox.question(gui, title, text,
                                  QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-    if reply != QMessageBox.StandardButton.Yes:
+    if reply != QMessageBox.StandardButton.Yes or not edit.current():
         return
 
     get_event_bus().emit(Events.Character.CLEAR_HISTORY, {"character_id": char_id})
 
 
 def clear_history_all(gui):
+    edit = DesktopEdit.capture()
+    if not edit.allowed:
+        return
     title = _("Подтвердите удаление всех историй", "Confirm deleting all histories")
     text = _("Это удалит историю всех персонажей без возможности восстановления. Продолжить?",
              "This will delete the history of all characters and cannot be undone. Continue?")
     reply = QMessageBox.question(gui, title, text,
                                  QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-    if reply != QMessageBox.StandardButton.Yes:
+    if reply != QMessageBox.StandardButton.Yes or not edit.current():
         return
 
     get_event_bus().emit(Events.Character.CLEAR_ALL_HISTORIES)
 
 
 def migrate_history(gui):
+    edit = DesktopEdit.capture()
+    if not edit.allowed:
+        return
     char_id = _selected_character_id(gui)
     char_name_for_text = char_id or _("(не выбран)", "(not selected)")
 
@@ -1014,7 +1033,7 @@ def migrate_history(gui):
              "Migrate history for '{name}' to structured format?\nA backup of the file will be created.").format(name=char_name_for_text)
     reply = QMessageBox.question(gui, title, text,
                                  QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-    if reply != QMessageBox.StandardButton.Yes:
+    if reply != QMessageBox.StandardButton.Yes or not edit.current():
         return
 
     success, count = migrate_character_history(char_id)
@@ -1048,6 +1067,9 @@ def save_character_provider(gui, provider: str):
 
 def migrate_to_db(gui):
     """Миграция JSON -> SQLite для ВЫБРАННОГО персонажа."""
+    edit = DesktopEdit.capture()
+    if not edit.allowed:
+        return
     if run_json_migration is None:
         QMessageBox.critical(gui, _("Ошибка", "Error"),
                              _("Скрипт миграции не найден (utils.migrate_to_sql).",
@@ -1071,13 +1093,16 @@ def migrate_to_db(gui):
     reply = QMessageBox.question(gui, title, text,
                                  QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
 
-    if reply != QMessageBox.StandardButton.Yes:
+    if reply != QMessageBox.StandardButton.Yes or not edit.current():
         return
 
     _start_migration_worker(gui, character_id=str(character_id))
 
 def migrate_to_db_all(gui):
     """Миграция JSON -> SQLite для ВСЕХ персонажей."""
+    edit = DesktopEdit.capture()
+    if not edit.allowed:
+        return
     if run_json_migration is None:
         QMessageBox.critical(gui, _("Ошибка", "Error"),
                              _("Скрипт миграции не найден (utils.migrate_to_sql).",
@@ -1092,7 +1117,7 @@ def migrate_to_db_all(gui):
 
     reply = QMessageBox.question(gui, title, text,
                                  QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-    if reply != QMessageBox.StandardButton.Yes:
+    if reply != QMessageBox.StandardButton.Yes or not edit.current():
         return
 
     _start_migration_worker(gui, character_id=None)
@@ -1100,6 +1125,9 @@ def migrate_to_db_all(gui):
 
 def restore_legacy_memory(gui):
     """Select and restore one pre-SQLite character backup with a preview first."""
+    edit = DesktopEdit.capture()
+    if not edit.allowed:
+        return
     character_id = _selected_character_id(gui)
     if not character_id:
         QMessageBox.information(gui, _("Информация", "Information"),
@@ -1191,17 +1219,20 @@ def restore_legacy_memory(gui):
         details,
         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
     )
-    if reply != QMessageBox.StandardButton.Yes:
+    if reply != QMessageBox.StandardButton.Yes or not edit.current():
         return
     _start_legacy_memory_recovery_worker(gui, preview, character_id)
 
 
 def _start_legacy_memory_recovery_worker(gui, preview, character_id: str, *, allow_reimport: bool = False) -> None:
+    edit = DesktopEdit.capture()
+    if not edit.allowed:
+        return
     from utils.legacy_memory_recovery import import_legacy_backup
 
     cancelled = False
     worker = TaskWorker(
-        import_legacy_backup,
+        partial(edit.run, import_legacy_backup),
         kwargs={
             "preview": preview,
             "target_character_id": character_id,
@@ -1238,6 +1269,8 @@ def _start_legacy_memory_recovery_worker(gui, preview, character_id: str, *, all
             return
         progress.close()
         status = str((result or {}).get("status") or "")
+        if not edit.current():
+            return
         if status == "already_imported":
             repeat = QMessageBox.question(
                 gui,
@@ -1247,7 +1280,7 @@ def _start_legacy_memory_recovery_worker(gui, preview, character_id: str, *, all
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
-            if repeat == QMessageBox.StandardButton.Yes:
+            if repeat == QMessageBox.StandardButton.Yes and edit.current():
                 _start_legacy_memory_recovery_worker(gui, preview, character_id, allow_reimport=True)
             return
         result = result or {}
@@ -1264,17 +1297,21 @@ def _start_legacy_memory_recovery_worker(gui, preview, character_id: str, *, all
         if backup_path:
             message += "\n\n" + _("Резервная копия БД: {path}", "Database backup: {path}").format(path=backup_path)
         QMessageBox.information(gui, _("Восстановление завершено", "Restore complete"), message)
+        if not edit.current():
+            return
         try:
             _request_character_reload(character_id)
             get_event_bus().emit(Events.RAG.INDEX_CHANGED)
         except Exception:
             pass
-        if hasattr(gui, "update_debug_info"):
+        if edit.current() and hasattr(gui, "update_debug_info"):
             gui.update_debug_info()
 
     def on_error(message: str):
         if not cancelled:
             progress.close()
+            if not edit.current():
+                return
             QMessageBox.critical(gui, _("Ошибка восстановления", "Restore error"), message)
 
     def on_cancel():
@@ -1304,11 +1341,14 @@ def _start_migration_worker(gui, character_id: str | None):
     Background migration with progress + cancel.
     `character_id=None` means "all characters".
     """
+    edit = DesktopEdit.capture()
+    if not edit.allowed:
+        return
     cancelled = False
 
     # Keep strong reference
     kwargs = {"character_id": character_id} if character_id else {"character_id": None}
-    worker = TaskWorker(run_json_migration, kwargs=kwargs, use_progress=True)
+    worker = TaskWorker(partial(edit.run, run_json_migration), kwargs=kwargs, use_progress=True)
 
     progress = QProgressDialog(
         _("Миграция данных...", "Migrating data..."),
@@ -1363,6 +1403,8 @@ def _start_migration_worker(gui, character_id: str | None):
         if cancelled:
             return
         progress.close()
+        if not edit.current():
+            return
 
         # reload data
         try:
@@ -1378,7 +1420,7 @@ def _start_migration_worker(gui, character_id: str | None):
             QMessageBox.information(gui, _("Успех", "Success"),
                                     _("Миграция завершена успешно.", "Migration completed successfully."))
 
-        if hasattr(gui, "update_debug_info"):
+        if edit.current() and hasattr(gui, "update_debug_info"):
             try:
                 gui.update_debug_info()
             except Exception:
@@ -1389,6 +1431,8 @@ def _start_migration_worker(gui, character_id: str | None):
         if cancelled:
             return
         progress.close()
+        if not edit.current():
+            return
         QMessageBox.critical(gui, _("Ошибка", "Error"), msg)
 
     def on_cancel():
@@ -1416,6 +1460,9 @@ def migrate_db_to_structured(gui, character_id: str | None = "current"):
     character_id='current' — текущий персонаж, None — все персонажи.
     """
 
+    edit = DesktopEdit.capture()
+    if not edit.allowed:
+        return
     if character_id == "current":
         character_id = _selected_character_id(gui)
         if not character_id:
@@ -1441,7 +1488,7 @@ def migrate_db_to_structured(gui, character_id: str | None = "current"):
 
     reply = QMessageBox.question(gui, title, text,
                                  QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-    if reply != QMessageBox.StandardButton.Yes:
+    if reply != QMessageBox.StandardButton.Yes or not edit.current():
         return
 
     progress = QProgressDialog(
@@ -1458,7 +1505,7 @@ def migrate_db_to_structured(gui, character_id: str | None = "current"):
     progress.setAutoReset(False)
 
     kwargs = {"character_id": character_id}
-    worker = TaskWorker(run_tags_to_structured_migration, kwargs=kwargs, use_progress=True)
+    worker = TaskWorker(partial(edit.run, run_tags_to_structured_migration), kwargs=kwargs, use_progress=True)
 
     def on_progress(curr, total):
         try:
@@ -1477,6 +1524,8 @@ def migrate_db_to_structured(gui, character_id: str | None = "current"):
 
     def on_finished(result):
         progress.close()
+        if not edit.current():
+            return
         res = result if isinstance(result, dict) else {}
         updated = res.get("rows_updated", "?")
         skipped = res.get("rows_skipped", "?")
@@ -1490,6 +1539,8 @@ def migrate_db_to_structured(gui, character_id: str | None = "current"):
 
     def on_error(err):
         progress.close()
+        if not edit.current():
+            return
         QMessageBox.critical(gui, _("Ошибка", "Error"), format_exception(err))
 
     def on_cancel():
@@ -1523,6 +1574,9 @@ def open_db_viewer_global(gui):
     dialog.exec()
 
 def run_history_dedup(gui):
+    edit = DesktopEdit.capture()
+    if not edit.allowed:
+        return
     character_id = _selected_character_id(gui)
     if not character_id:
         QMessageBox.warning(gui, _("Ошибка", "Error"), _("Некорректный ID персонажа.", "Invalid character ID."))
@@ -1540,14 +1594,14 @@ def run_history_dedup(gui):
 
     reply = QMessageBox.question(gui, title, text,
                                  QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-    if reply != QMessageBox.StandardButton.Yes:
+    if reply != QMessageBox.StandardButton.Yes or not edit.current():
         return
 
     cancelled = False
     from managers.database_manager import DatabaseManager
     db = DatabaseManager()
 
-    worker = TaskWorker(db.dedupe_history, kwargs={"character_id": str(character_id)})
+    worker = TaskWorker(partial(edit.run, db.dedupe_history), kwargs={"character_id": str(character_id)})
 
     progress = QProgressDialog(_("Очистка дублей...", "Removing duplicates..."),
                                _("Отмена", "Cancel"),
@@ -1562,12 +1616,16 @@ def run_history_dedup(gui):
         if cancelled:
             return
         progress.close()
+        if not edit.current():
+            return
         QMessageBox.information(
             gui,
             _("Готово", "Done"),
             _("Удалено дублей: {n}", "Duplicates removed: {n}").format(n=int(result or 0))
         )
         # по желанию можно обновить UI/данные
+        if not edit.current():
+            return
         try:
             _request_character_reload(character_id)
         except Exception:
@@ -1579,6 +1637,8 @@ def run_history_dedup(gui):
         if cancelled:
             return
         progress.close()
+        if not edit.current():
+            return
         QMessageBox.critical(gui, _("Ошибка", "Error"), msg)
 
     def on_cancel():
@@ -1599,6 +1659,9 @@ def run_history_dedup(gui):
     worker.start()
 
 def run_history_dedup_all(gui):
+    edit = DesktopEdit.capture()
+    if not edit.allowed:
+        return
     title = _("Подтверждение", "Confirmation")
     text = _(
         "Удалить дубли в истории ДЛЯ ВСЕХ персонажей?\n\n"
@@ -1612,14 +1675,14 @@ def run_history_dedup_all(gui):
     )
     reply = QMessageBox.question(gui, title, text,
                                  QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-    if reply != QMessageBox.StandardButton.Yes:
+    if reply != QMessageBox.StandardButton.Yes or not edit.current():
         return
 
     cancelled = False
     from managers.database_manager import DatabaseManager
     db = DatabaseManager()
 
-    worker = TaskWorker(db.dedupe_history, kwargs={"character_id": None})
+    worker = TaskWorker(partial(edit.run, db.dedupe_history), kwargs={"character_id": None})
 
     progress = QProgressDialog(_("Очистка дублей (все персонажи)...", "Removing duplicates (all characters)..."),
                                _("Отмена", "Cancel"),
@@ -1633,11 +1696,15 @@ def run_history_dedup_all(gui):
         if cancelled:
             return
         progress.close()
+        if not edit.current():
+            return
         QMessageBox.information(
             gui,
             _("Готово", "Done"),
             _("Удалено дублей: {n}", "Duplicates removed: {n}").format(n=int(result or 0))
         )
+        if not edit.current():
+            return
         try:
             _request_character_reload(None)
         except Exception:
@@ -1649,6 +1716,8 @@ def run_history_dedup_all(gui):
         if cancelled:
             return
         progress.close()
+        if not edit.current():
+            return
         QMessageBox.critical(gui, _("Ошибка", "Error"), msg)
 
     def on_cancel():
@@ -2223,32 +2292,41 @@ def _start_export_worker(gui, settings: dict):
 
 def import_db_for_character(gui):
     # “просто выбрать путь”, но импорт мапим в текущего персонажа (override character_id)
+    edit = DesktopEdit.capture()
+    if not edit.allowed:
+        return
     cid = _selected_character_id(gui)
     if not cid:
         QMessageBox.warning(gui, _("Ошибка", "Error"), _("Персонаж не выбран.", "No character selected."))
         return
 
     path, _flt = QFileDialog.getOpenFileName(gui, _("Выберите файл", "Select file"), os.getcwd(), "JSON (*.json)")
-    if not path:
+    if not path or not edit.current():
         return
 
     _start_import_worker(gui, path, override_character_id=str(cid))
 
 
 def import_db_for_all(gui):
+    edit = DesktopEdit.capture()
+    if not edit.allowed:
+        return
     path, _flt = QFileDialog.getOpenFileName(gui, _("Выберите файл", "Select file"), os.getcwd(), "JSON (*.json)")
-    if not path:
+    if not path or not edit.current():
         return
     _start_import_worker(gui, path, override_character_id=None)
 
 
 def _start_import_worker(gui, path: str, override_character_id: str | None):
     from managers.database_manager import DatabaseManager
+    edit = DesktopEdit.capture()
+    if not edit.allowed:
+        return
     db = DatabaseManager()
 
     cancelled = False
     worker = TaskWorker(
-        db.import_from_json_file,
+        partial(edit.run, db.import_from_json_file),
         kwargs={"path": path, "override_character_id": override_character_id},
         use_progress=True
     )
@@ -2278,8 +2356,12 @@ def _start_import_worker(gui, path: str, override_character_id: str | None):
         if cancelled:
             return
         progress.close()
+        if not edit.current():
+            return
         QMessageBox.information(gui, _("Успех", "Success"),
                                 _("Загрузка завершена.\n\n{msg}", "Import completed.\n\n{msg}").format(msg=str(result or "")))
+        if not edit.current():
+            return
         try:
             _request_character_reload(override_character_id)
         except Exception:
@@ -2289,6 +2371,8 @@ def _start_import_worker(gui, path: str, override_character_id: str | None):
         if cancelled:
             return
         progress.close()
+        if not edit.current():
+            return
         QMessageBox.critical(gui, _("Ошибка", "Error"), msg)
 
     def on_cancel():

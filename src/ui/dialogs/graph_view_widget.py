@@ -633,6 +633,7 @@ class GraphViewPage(QWidget):
     def __init__(self, parent: QWidget, *, db: QSqlDatabase, character_id: Optional[str] = None):
         super().__init__(parent)
         self.db = db
+        self.edit_access = parent.edit_access
         self.character_id = character_id
 
         layout = QVBoxLayout(self)
@@ -662,6 +663,7 @@ class GraphViewPage(QWidget):
             "Переклассифицировать сущности типа «thing» в person/place/concept через LLM",
             "Reclassify default 'thing' entities into person/place/concept via LLM",
         ))
+        self.btn_detect_types.setEnabled(self.edit_access.current())
         self.btn_detect_types.clicked.connect(self._start_type_backfill)
         toolbar.addWidget(self.btn_detect_types)
 
@@ -855,6 +857,8 @@ class GraphViewPage(QWidget):
     # ----- manual entity-type editing (ПКМ по узлу) -----
 
     def _on_node_context_menu(self, node: GNode, global_pos):
+        if not self.edit_access.current():
+            return
         menu = QMenu(self)
         header = menu.addAction(f"{node.name} · {node.entity_type or 'thing'}")
         header.setEnabled(False)
@@ -870,7 +874,7 @@ class GraphViewPage(QWidget):
         menu.exec(global_pos)
 
     def _set_node_type(self, entity_id: int, entity_type: str) -> None:
-        if entity_type not in ("person", "place", "thing", "concept"):
+        if not self.edit_access.current() or entity_type not in ("person", "place", "thing", "concept"):
             return
         if not self.db or not self.db.isOpen():
             return
@@ -878,7 +882,7 @@ class GraphViewPage(QWidget):
         q.prepare("UPDATE graph_entities SET entity_type = ? WHERE id = ?")
         q.addBindValue(entity_type)
         q.addBindValue(int(entity_id))
-        if q.exec():
+        if self.edit_access.run(q.exec):
             # Правим узел на месте — без пересчёта раскладки/перезагрузки.
             n = self.canvas.nodes.get(int(entity_id))
             if n is not None:
@@ -935,6 +939,8 @@ class GraphViewPage(QWidget):
         return None
 
     def _start_type_backfill(self) -> None:
+        if not self.edit_access.current():
+            return
         char_ids = self._char_ids_with_untyped()
         if not char_ids:
             QMessageBox.information(
@@ -968,11 +974,13 @@ class GraphViewPage(QWidget):
                 progress.setValue(curr)
 
         def cleanup_worker():
-            self.btn_detect_types.setEnabled(True)
+            self.btn_detect_types.setEnabled(self.edit_access.current())
 
         def on_finished(res):
             progress.close()
             cleanup_worker()
+            if not self.edit_access.current():
+                return
             res = res or {}
             QMessageBox.information(
                 self,
@@ -986,12 +994,15 @@ class GraphViewPage(QWidget):
         def on_error(msg: str):
             progress.close()
             cleanup_worker()
+            if not self.edit_access.current():
+                return
             QMessageBox.warning(self, _("Ошибка", "Error"), str(msg))
 
         def on_cancelled():
             progress.close()
             cleanup_worker()
-            self._reload()
+            if self.edit_access.current():
+                self._reload()
 
         worker.progress_signal.connect(on_progress)
         worker.finished_signal.connect(on_finished)
@@ -1010,6 +1021,8 @@ class GraphViewPage(QWidget):
         from core.services import use
         from services.contracts import GenerationService, UtilityGenerationRequest
 
+        if not self.edit_access.current():
+            return {}
         db = DatabaseManager()
         gen = use(GenerationService)
         preset_id = self._resolve_graph_preset()
@@ -1030,6 +1043,8 @@ class GraphViewPage(QWidget):
                 continue
 
             def generate(prompt: str, _cid=cid) -> str:
+                if not self.edit_access.current():
+                    return ""
                 res = gen.generate_utility(UtilityGenerationRequest(
                     prompt=prompt,
                     character_id=_cid,
@@ -1037,7 +1052,7 @@ class GraphViewPage(QWidget):
                     preset_id=preset_id,
                     request_timeout=60.0,
                 ))
-                return res.text if (res and res.ok) else ""
+                return res.text if res and res.ok and self.edit_access.current() else ""
 
             def prog(done: int, total: int, _base=base) -> bool:
                 if progress_callback:

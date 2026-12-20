@@ -126,7 +126,8 @@ class ChatPanel(QWidget):
 
     @property
     def history_guard(self) -> tuple:
-        return (id(self), self._state.mode_revision, self._state.show_scoped_sandbox)
+        source = (id(self), self._state.profile_id, self._state.session_selection)
+        return (source, self._state.mode_revision, self._state.show_scoped_sandbox)
 
     @property
     def staged_images(self) -> list[bytes]:
@@ -138,6 +139,12 @@ class ChatPanel(QWidget):
     def render(self, state: ChatPanelState) -> None:
         old = self._state
         self._state = state
+        if old.profile_id != state.profile_id:
+            self.user_entry.clear()
+            self._staged_images.clear()
+            self.image_preview_bar.clear()
+            self.image_preview_bar.hide()
+            self.chat_window.clear_messages()
         if self._open_hardcore_context is not None:
             dialog, ref, revision, owner = self._open_hardcore_context
             if dialog.isVisible() and not self._hardcore_context_current(ref, revision, owner):
