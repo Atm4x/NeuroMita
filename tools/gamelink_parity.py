@@ -551,8 +551,9 @@ def _delivery_checks(rows):
             body = frame["body"]
             data = body["data"]
             uid, request = _task_key(frame["uid"]), _uuid(data.get("req_id"))
+            origin = requests["personal-a"] if name == "death" and frame["status"] == "CANCELLED" else source
             if (not uid or uid != _task_key(body["uid"]) or frame["status"] != body["status"]
-                    or request != _uuid(source.get("req_id")) or tasks.setdefault(uid, request) != request):
+                    or request != _uuid(origin.get("req_id")) or tasks.setdefault(uid, request) != request):
                 failures.append(f"{name}: inconsistent task identity or status")
             if "client_id" in data and connections.get(_uuid(data["client_id"])) != client:
                 failures.append(f"{name}: wrong task recipient")
@@ -607,6 +608,103 @@ def normalized(rows, sandbox=None):
 
 
 
+def _early_cancellation(rows):
+    """Prove the sole delivery on death. Keep both steps exactly as captured."""
+    index = {r["name"]: r for r in rows}
+    if "late" not in index:
+        return False
+    source, death, retry, late = (index[k] for k in ("personal-a", "death", "retry-death", "late"))
+    if late["frames"] and not any(f.get("status") == "CANCELLED" for f in death["frames"]):
+        return False
+
+    def require(condition, reason):
+        if not condition:
+            raise ValueError(f"invalid cancellation at death/late: {reason}")
+
+    peer = source["client"]
+    packet = source["packet"]
+    scope = packet["context"]["hardcore_actor_memory"]
+    request = packet["req_id"]
+    for row in (source, death, retry, late):
+        require(row["client"] == row["owner"] == peer and not row["other_frames"]
+                and _uuid(row["branch"]) == _uuid(scope["branch_id"]), "wrong peer, owner or branch")
+    require(not late["frames"] and not late["history"] and not any(late["views"].values()),
+            "duplicate delivery or late write")
+    require(not retry["history"] and not any(r["calls"] for r in (death, retry, late)), "retry write or dispatch")
+    require(len(source["frames"]) == len(source["calls"]) == 1, "ambiguous source")
+    pending = source["frames"][0]
+    uid = pending.get("uid")
+    require(isinstance(uid, str) and uid and not uid.startswith("abrt_"), "missing task UID")
+    results = [f for f in death["frames"] if f.get("type") == "timeline_result"]
+    updates = [f for f in death["frames"] if f.get("type") == "task_update"]
+    require(len(death["frames"]) == 2 and len(results) == len(updates) == 1, "expected one result and one update")
+    cancelled, result = updates[0], results[0]
+    command = death["packet"]
+    stamp = result.get("body", {})
+    require(result.get("ok") is True and result.get("req_id") == command["req_id"]
+            and _uuid(stamp.get("death_id")) == _uuid(command["operation_id"])
+            and _uuid(stamp.get("actor_id")) == _uuid(scope["actor_instance_id"])
+            and stamp.get("template_id") == scope["character_id"]
+            and type(stamp.get("previous_epoch")) is int and type(stamp.get("epoch")) is int
+            and stamp["previous_epoch"] == scope["epoch"] and stamp["epoch"] == scope["epoch"] + 1
+            and all(_uuid(stamp.get(k)) == _uuid(scope[k]) for k in ("session_id", "branch_id")),
+            "unconfirmed death or different actor")
+    require(len(death["history"]) == 1, "unexpected death writes")
+    reset = death["history"][0]
+    require(reset["kind"] == "CharacterContextReset" and reset["id"]
+            and _uuid(reset["id"]) == _uuid(stamp.get("reset_event_id"))
+            and _uuid(reset["branch"]) == _uuid(scope["branch_id"])
+            and _uuid(reset["session"]) == _uuid(scope["session_id"])
+            and reset["payload"] in ({}, {"hardcore_death_id": stamp["death_id"]}), "wrong reset event")
+
+    handshake = index["reconnect"]["frames"][0]
+    session = handshake.get("session_id")
+    require(handshake.get("type") == "hello_ack" and handshake.get("owns_player_input") is True
+            and handshake.get("client_role") == "game" and session, "unconfirmed game peer")
+    for frame, status in ((pending, "PENDING"), (cancelled, "CANCELLED")):
+        body = frame.get("body", {})
+        data = body.get("data", {})
+        require(frame.get("type") == "task_update" and frame.get("status") == body.get("status") == status
+                and _uuid(frame.get("uid")) == _uuid(body.get("uid")) == _uuid(uid)
+                and data.get("req_id") == request and data.get("character") == packet["character"]
+                and body.get("type") == data.get("event_type") == packet["type"]
+                and canonical(data.get("hardcore_actor_memory")) == canonical(scope),
+                "task, request or actor stamp mismatch")
+        for part in (frame, body, data):
+            require(part.get("client_role", "game") == "game"
+                    and _uuid(part.get("client_id", peer)) in (peer, _uuid(session))
+                    and part.get("req_id", request) == request and _uuid(part.get("uid", uid)) == _uuid(uid),
+                    "wrong recipient or conflicting identity")
+        require(body.get("result") in (None, {}) and "result" not in frame and "result" not in data
+                and not ({"response", "segments", "effects"} & (frame.keys() | body.keys() | data.keys())),
+                "result on pending or cancelled task")
+
+    # A second delivery may be on another connection, on a retry or after late.
+    identities = {_uuid(uid), _uuid(request)}
+    for row in rows:
+        for frames in [row["frames"], *row["other_frames"].values()]:
+            for frame in frames:
+                if frames is row["frames"] and ((row is source and frame is pending)
+                                                or (row is death and frame is cancelled)):
+                    continue
+                body = frame.get("body") or {}
+                for part in (frame, body, frame.get("data") or {}, body.get("data") or {}):
+                    require(all(_task_key(part.get(k)) not in identities for k in ("uid", "task_uid", "req_id")),
+                            "duplicate or conflicting task delivery")
+    for row in rows[rows.index(death):]:
+        for event in row["history"]:
+            require(not _references_cancelled_task(event, identities, scope), "stale task written to history")
+    return True
+
+
+def _references_cancelled_task(value, identities, scope):
+    if isinstance(value, dict):
+        return value == scope or any(_references_cancelled_task(v, identities, scope) for v in value.values())
+    if isinstance(value, list):
+        return any(_references_cancelled_task(v, identities, scope) for v in value)
+    return isinstance(value, str) and _task_key(value) in identities
+
+
 def validate(trace, manifest, engine, *, prefix=False):
     if trace["engine"] != engine or canonical(trace["manifest"]) != canonical(manifest):
         raise ValueError(f"{engine}: wrong engine or manifest")
@@ -627,12 +725,12 @@ def validate(trace, manifest, engine, *, prefix=False):
         if (not all(isinstance(row[k], list) for k in ("calls", "history", "frames"))
                 or not {"Kind", "Crazy", "Cappie"} <= row["views"].keys()
                 or not isinstance(row["other_frames"], dict) or not row["branch"] or "owner" not in row
-                or (not row["frames"] and row["packet"].get("control") != "disconnect")):
+                or (not row["frames"] and name != "late" and row["packet"].get("control") != "disconnect")):
             raise ValueError(f"{engine}: incomplete evidence at {name}")
         if any(str(f.get("error", "")).startswith("Action failed:") for f in row["frames"]):
             raise ValueError(f"{engine}: handler exception at {name}")
         for call in row["calls"]:
-            if (not call["owner"] or call["request"] != row["packet"]["req_id"]
+            if (not call["owner"] or not row["packet"].get("req_id") or call["request"] != row["packet"]["req_id"]
                     or not all(call[k] and all("role" in m and "content" in m for m in call[k])
                                for k in ("before", "messages"))):
                 raise ValueError(f"{engine}: incomplete prompt at {name}")
@@ -640,9 +738,11 @@ def validate(trace, manifest, engine, *, prefix=False):
         if not audiences <= row["views"].keys() or any(not isinstance(v, list) for v in row["views"].values()):
             raise ValueError(f"{engine}: missing audience at {name}")
         bind(name, row["frames"], variables)
+    _early_cancellation(trace["rows"])
 
 
 def findings(rows):
+    early = _early_cancellation(rows)
     failures = _delivery_checks(rows)
     rows = normalized(rows)
     index = {row["name"]: row for row in rows}
@@ -652,7 +752,10 @@ def findings(rows):
             failures.append(f"{name}: {reason}")
 
     def frame(name):
-        return index[name]["frames"][0]
+        frames = index[name]["frames"]
+        if early and name == "death":
+            return next(f for f in frames if f["type"] == "timeline_result")
+        return frames[0]
 
     def body(name):
         return frame(name).get("body", {})
@@ -733,10 +836,11 @@ def findings(rows):
     check("survivor", body("survivor") == body("b"), "sibling changed")
     owners = [c["owner"] for k in ("personal-a", "personal-b", "fresh") for c in index[k]["calls"]]
     check("fresh", len(set(owners)) == 3 and "Kind" not in owners, "shared identity")
-    check("late", frame("late").get("status") == "CANCELLED" and not body("late").get("result")
-          and not index["late"]["history"], "stale completion")
-    for name, source in (("late", "personal-a"), ("sibling", "personal-b")):
-        check(name, frame(name).get("uid") == frame(source).get("uid"), "wrong delivery")
+    if not early:
+        check("late", frame("late").get("status") == "CANCELLED" and not body("late").get("result")
+              and not index["late"]["history"], "stale completion")
+        check("late", frame("late").get("uid") == frame("personal-a").get("uid"), "wrong delivery")
+    check("sibling", frame("sibling").get("uid") == frame("personal-b").get("uid"), "wrong delivery")
     for name in ("personal-a", "personal-b", "fresh"):
         scope = index[name]["packet"]["context"]["hardcore_actor_memory"]
         check(name, body(name).get("data", {}).get("hardcore_actor_memory") == scope, "wrong actor stamp")

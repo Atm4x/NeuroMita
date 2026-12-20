@@ -204,3 +204,94 @@ def test_partial_evidence_cannot_pass_full_gate(runs, tmp_path):
     path.write_text("\n".join(map(parity.canonical, [header, *partial["rows"]])), encoding="utf-8")
     with pytest.raises(ValueError, match="checkout"):
         parity.prefix_report(reference, [path])
+
+
+@pytest.fixture
+def early(runs):
+    # Synthetic timing variant. The comparator must leave the supplied rows unchanged.
+    trace = deepcopy(runs[1])
+    row(trace, "death")["frames"].append(deepcopy(row(trace, "late")["frames"][0]))
+    row(trace, "late")["frames"] = []
+    return trace
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_death_delivery_remains_at_its_observed_step(runs, early, reverse):
+    if reverse:
+        row(early, "death")["frames"].reverse()
+    original = deepcopy(early)
+    assert parity.compare(runs[0], early, "python") == ["death.frames", "late.frames"]
+    assert parity.findings(early["rows"]) == []
+    assert early == original
+
+
+@pytest.mark.parametrize("field,value", [
+    ("uid", "different-task"),
+    ("status", "SUCCESS"),
+    ("type", "error"),
+    ("result", {"response": "leak"}),
+    ("body.uid", "different-task"),
+    ("body.status", "PENDING"),
+    ("body.result", {"effects": ["damage"]}),
+    ("body.result", []),
+    ("body.data.req_id", "sibling-request"),
+    ("body.data.character", "Crazy"),
+    ("body.data.client_id", "watch"),
+    ("body.data.result", {"response": "leak"}),
+    ("body.client_id", "old"),
+    ("req_id", "unrelated"),
+    ("client_id", "watch"),
+    ("body.data.client_role", "observer"),
+    ("body.data.hardcore_actor_memory.actor_instance_id", parity.ident("b")),
+    ("body.data.hardcore_actor_memory.epoch", 1),
+    ("body.data.hardcore_actor_memory.session_id", "other-run"),
+    ("body.data.hardcore_actor_memory.branch_id", "other-branch"),
+])
+def test_empty_late_requires_exact_cancelled_frame(early, field, value):
+    target = row(early, "death")["frames"][1]
+    *parents, key = field.split(".")
+    for parent in parents:
+        target = target[parent]
+    target[key] = value
+    with pytest.raises(ValueError, match="death/late"):
+        parity.validate(early, early["manifest"], "python")
+
+
+@pytest.mark.parametrize("step", ["death", "retry-death", "late", "sibling", "fresh"])
+def test_cancelled_must_be_unique_across_all_deliveries(early, step):
+    row(early, step)["frames"].append(deepcopy(row(early, "death")["frames"][1]))
+    with pytest.raises(ValueError, match="death/late"):
+        parity.validate(early, early["manifest"], "python")
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda a: a["death"]["frames"].pop(),
+    lambda a: a["retry-death"]["frames"].append(a["death"]["frames"].pop()),
+    lambda a: a["death"]["other_frames"].update(watch=[a["death"]["frames"].pop()]),
+    lambda a: a["fresh"]["other_frames"].update(watch=[a["death"]["frames"][1]]),
+    lambda a: a["death"].update(owner="watch"),
+    lambda a: a["reconnect"]["frames"][0].update(owns_player_input=False),
+    lambda a: a["death"]["frames"][0]["body"].update(epoch=True),
+    lambda a: a["fresh"]["history"].append(dict(a["flush"]["history"][0],
+        payload={"nested": {"uid": a["personal-a"]["frames"][0]["uid"]}})),
+    lambda a: a["late"].update(owner="old"),
+    lambda a: a["personal-a"]["frames"][0].update(status="ABORTED"),
+    lambda a: a["personal-a"]["calls"].clear(),
+    lambda a: a["death"]["frames"][0].update(ok=False),
+    lambda a: a["death"]["frames"][0]["body"].update(actor_id=parity.ident("b")),
+    lambda a: a["death"]["frames"][0]["body"].update(reset_event_id="unrelated"),
+    lambda a: a["death"]["history"].clear(),
+    lambda a: a["death"]["history"].append(a["flush"]["history"][0]),
+    lambda a: a["death"]["history"][0].update(kind="CharacterMessage"),
+    lambda a: a["retry-death"]["history"].append(a["flush"]["history"][0]),
+    lambda a: a["late"]["history"].append(a["flush"]["history"][0]),
+    lambda a: a["late"]["views"]["Kind"].append("stale"),
+    lambda a: a["sibling"]["history"].append(dict(a["flush"]["history"][0],
+        payload={"request_id": a["personal-a"]["packet"]["req_id"]})),
+    lambda a: a["death"]["frames"].__setitem__(1, deepcopy(a["sibling"]["frames"][0])),
+    lambda a: a["sibling"]["frames"].clear(),
+])
+def test_empty_late_cannot_cover_missing_evidence_or_stale_writes(early, mutate):
+    mutate({r["name"]: r for r in early["rows"]})
+    with pytest.raises(ValueError):
+        parity.validate(early, early["manifest"], "python")
