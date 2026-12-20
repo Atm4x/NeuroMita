@@ -247,6 +247,7 @@ def test_last_desktop_disconnect_stops_request_and_deactivates_mode():
     server.client_roles = {"one": server.DESKTOP_ROLE, "two": server.DESKTOP_ROLE}
     for name in ("active_connections", "client_tasks", "last_participants", "_last_sent_dialogue_text"):
         setattr(server, name, {})
+    server.desktop_sessions = {}
     server._deactivate_desktop_mode = MagicMock()
     server.set_desktop_watch_request("one", True)
     server.set_desktop_watch_request("two", True)

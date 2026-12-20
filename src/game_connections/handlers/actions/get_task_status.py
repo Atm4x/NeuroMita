@@ -26,6 +26,10 @@ class GetTaskStatusAction:
             await ctx.server.send_error(ctx.writer, f"Task {task_uid} not found")
             return
 
+        if task.data.get("client_role") == "desktop":
+            await ctx.server.send_error(ctx.writer, "Task is unavailable")
+            return
+
         try:
             scope = require_task_actor_memory(task, client_id=getattr(ctx, "client_id", ""), wait=False)
             if scope is not None:

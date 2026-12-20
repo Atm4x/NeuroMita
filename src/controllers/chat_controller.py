@@ -827,6 +827,10 @@ class ChatController(ChatService, GenerationActivityService):
             if desktop_sandbox_scope is not None:
                 sessions.assert_desktop_sandbox_write_scope(desktop_sandbox_scope)
                 return result
+            if (result is not None and (game_state or {}).get("_desktop_character")
+                    and (result.character_id != character_id or isinstance(result.voice_profile, dict)
+                         and result.voice_profile.get("character_id", character_id) != character_id)):
+                result = None
             if result is None:
                 trace_status = "error"
                 trace_error_stage = "generation"
@@ -1222,8 +1226,9 @@ class ChatController(ChatService, GenerationActivityService):
                 except (InvalidTimelineOperation, StateUnavailable, TimelineNotFound):
                     finish_desktop()
                     return
-            elif conversation_timeline is not None and (kwargs.get("hardcore_actor_memory") is not None
-                    or sessions is None or not sessions.active_requires_exact_actor_memory()):
+            elif (kwargs.get("timeline_turn") is None and conversation_timeline is not None
+                  and (kwargs.get("hardcore_actor_memory") is not None
+                       or sessions is None or not sessions.active_requires_exact_actor_memory())):
                 game_state = kwargs.get("game_state") or {}
                 consumed = game_state.get("_timeline_event_ids") or ()
                 kwargs["timeline_turn"] = conversation_timeline.runtime.capture(
@@ -1381,6 +1386,8 @@ class ChatController(ChatService, GenerationActivityService):
             player_message_source=player_message_source,
             previous_player_message_source=previous_player_message_source,
             gm_instruction_override=data.get("gm_instruction_override"),
+            timeline_turn=data.get("overlay_timeline_turn"),
+            timeline_initiate=data.get("overlay_timeline_turn") is not None and not data.get("user_input"),
             hardcore_actor_memory=data.get("hardcore_actor_memory"),
             desktop_sandbox_scope=desktop,
             desktop_chat_guard=route_guard,

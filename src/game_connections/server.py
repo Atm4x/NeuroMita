@@ -8,7 +8,7 @@ import os
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from core.state_barrier import StateUnavailable
-from domain.timeline import TimelineConflict, InvalidTimelineOperation
+from domain.timeline import TimelineConflict, InvalidTimelineOperation, TimelineNotFound
 from game_connections.hardcore_dialogue_wire import hardcore_task_body
 from itertools import count
 from typing import Optional, Dict, Any, Set, Callable
@@ -18,6 +18,7 @@ from core.task_supervisor import task_supervisor
 from managers.task_manager import TaskStatus
 import uuid
 
+from game_connections.desktop_session import DesktopSession
 from game_connections.handlers import build_action_registry
 from game_connections.handlers.registry import RequestContext
 
@@ -72,6 +73,7 @@ class ChatServerNew:
         # Роль подключения: кто вправе принимать голос игрока. Объявляется
         # рукопожатием (action=hello) или полем client_role в первом запросе.
         self.client_roles: Dict[str, str] = {}
+        self.desktop_sessions: dict[str, DesktopSession] = {}
         # Таблицы подключений меняет цикл событий сервера, а читают их GUI и
         # поток ASR — «кому отдать распознанную фразу» спрашивают оттуда.
         # Без лока читатель видел бы полуобновлённую картину.
@@ -268,6 +270,7 @@ class ChatServerNew:
     def _forget_client_state(self, client_id: str) -> None:
         with self._clients_lock:
             self.active_connections.pop(client_id, None)
+            self.desktop_sessions.pop(client_id, None)
             was_desktop = self.client_roles.pop(client_id, None) == self.DESKTOP_ROLE
             desktop_alive = any(role == self.DESKTOP_ROLE for role in self.client_roles.values())
         if was_desktop:
@@ -334,6 +337,17 @@ class ChatServerNew:
 
         with self._clients_lock:
             role = self.client_roles.get(client_id, "")
+        if role == self.DESKTOP_ROLE and action != "hello":
+            session = self.desktop_sessions.get(client_id)
+            if (session is None or action not in ("desktop_state", "create_task", "speech_state", "asr_ptt_state")
+                    or (action != "create_task" and not session.accepts(request))):
+                await self.send_json(writer, {"type": "error", "req_id": request.get("req_id"),
+                                              "error": "Invalid Desktop session or action"})
+                return
+        elif role != self.DESKTOP_ROLE and (request.get("client_role") == self.DESKTOP_ROLE
+                or (isinstance(request.get("context"), dict) and request["context"].get("desktop_mode"))):
+            await self.send_error(writer, "Desktop requires a dedicated connection")
+            return
         ctx = RequestContext(server=self, client_id=client_id, writer=writer, event_bus=self.event_bus, client_role=role)
         try:
             await handler.handle(request, ctx)
@@ -344,7 +358,8 @@ class ChatServerNew:
                 f"Ошибка обработчика action={action!r} от {client_id}: {format_exception(exc)}",
                 exc_info=True,
             )
-            await self.send_error(writer, f"Action failed: {action}")
+            await self.send_json(writer, {"type": "error", "req_id": request.get("req_id"),
+                                          "error": f"Action failed: {action}"})
 
     def _should_block_event(self, event_type: str) -> bool:
         if not self.ignore_game_requests:
@@ -384,17 +399,65 @@ class ChatServerNew:
             body["data"]["req_id"] = req_id
 
         message = {"type": "task_update", "uid": uid, "status": TaskStatus.ABORTED.value, "body": body}
+        if client_id in self.desktop_sessions:
+            message.update(self.desktop_sessions[client_id].route)
         await self.send_json(writer, message)
 
     async def send_task_update(self, client_id: str, task):
         writer = self._writer_for(client_id)
         if writer is None:
             return False
+        if client_id in self.desktop_sessions or task.data.get("client_role") == self.DESKTOP_ROLE:
+            return await self._send_desktop_task_update(client_id, writer, task)
+        if task.data.get("client_id") and task.data["client_id"] != client_id:
+            return False
         if "hardcore_actor_memory" in task.data:
             return await self._send_hardcore_task_update(client_id, writer, task)
         body = task.to_dict()
         message ={"type": "task_update", "uid": task.uid, "status": body.get("status", task.status.value), "body": body}
         return await self.send_json(writer, message)
+
+    async def _send_desktop_task_update(self, client_id, writer, task):
+        from core.services import services
+        from services.unity_sessions import UnitySessions
+
+        session = self.desktop_sessions.get(client_id)
+        if session is None or session.pending is None:
+            return False
+        uid, turn = session.pending
+        if (task.uid != uid or task.data.get("client_id") != client_id
+                or task.data.get("req_id") != turn.request_id or not session.accepts(task.data)):
+            return False
+        if isinstance(task.result, dict) and not session.matches(task.result):
+            session.pending = None
+            await self.send_json(writer, dict(session.route, type="error", req_id=turn.request_id,
+                                              error="Desktop reply route mismatch"))
+            return False
+
+        @contextmanager
+        def current_turn():
+            sessions = services().get_optional(UnitySessions)
+            if sessions is None:
+                raise StateUnavailable("Desktop timeline unavailable")
+            with sessions.runtime.state.access(wait=False):
+                sessions.assert_desktop_sandbox_write_scope(turn.scope)
+                yield
+
+        body = task.to_dict()
+        message = dict(session.route, type="task_update", uid=uid, status=body["status"], body=body)
+        terminal = body["status"] not in (TaskStatus.PENDING.value, TaskStatus.VOICING.value)
+        if terminal:
+            session.pending = None
+        try:
+            sent = await self.send_json(writer, message, guard=current_turn)
+            if not sent and session.pending == (uid, turn):
+                session.pending = None
+            return sent
+        except (StateUnavailable, InvalidTimelineOperation, TimelineConflict, TimelineNotFound):
+            session.pending = None
+            await self.send_json(writer, dict(session.route, type="error", req_id=turn.request_id,
+                                              error="Desktop history changed"))
+            return False
 
     async def _send_hardcore_task_update(self, client_id, writer, task):
         from core.services import services
@@ -495,8 +558,9 @@ class ChatServerNew:
                 pass
 
         with self._clients_lock:
-            self.active_connections.clear()
-            self.client_roles.clear()
+            remaining = tuple(self.active_connections)
+        for client_id in remaining:
+            self._forget_client_state(client_id)
 
     # Runtime setters
     def set_ignore_game_requests(self, value: bool):
@@ -530,7 +594,7 @@ class ChatServerNew:
 
         async def _push():
             writer = self._writer_for(client_id)
-            if writer is not None:
+            if writer is not None and client_id not in self.desktop_sessions:
                 await self.send_json(writer, payload)
 
         try:
@@ -549,7 +613,9 @@ class ChatServerNew:
             return
 
         async def _push():
-            writers = self._writers_snapshot()
+            with self._clients_lock:
+                writers = [writer for cid, writer in self.active_connections.items()
+                           if self.client_roles.get(cid) != self.DESKTOP_ROLE]
             if not writers:
                 return
             await asyncio.gather(*(self.send_json(w, payload) for w in writers), return_exceptions=True)
@@ -708,6 +774,8 @@ class ChatServerNew:
         target = str(client_id or "")
 
         async def _push() -> bool:
+            if target in self.desktop_sessions:
+                return False
             writer = self._writer_for(target) if target else None
             if writer is None:
                 logger.info(f"asr_text: сессия {target!r} уже закрыта, отправлять некому")

@@ -11,7 +11,7 @@ from services.conversation_timeline import compact_reaction_history
 from services.dialogue_roster_context import historical_dialogue_observation
 from services.unity_timeline import UnityTimelineIngress, unity_event_visible_to
 from services.unity_sessions import HardcoreActorMemory, UnitySessions
-from domain.timeline import InvalidTimelineOperation, TimelineConflict
+from domain.timeline import InvalidTimelineOperation, TimelineConflict, TimelineNotFound
 from core.state_barrier import StateUnavailable
 from services.contracts import CharacterRegistry, GameLinkService, PlayerMessageSource, SettingsService, TaskService
 from domain.dialogue_identity import DialogueActorKind
@@ -20,6 +20,7 @@ from services.dialogue_identity_resolver import DialogueIdentityResolver
 from core.request_policy import resolve_policy
 from managers.task_manager import TaskStatus
 from managers.unity_retry_store import UnityRetryStore
+from game_connections.desktop_session import DesktopTurn
 from game_connections.handlers.registry import RequestContext
 from game_connections.shared_image_transfer import collect_context_images
 
@@ -283,6 +284,7 @@ async def _dispatch_task(
     extra_task_data: Optional[dict] = None,
     abort_reason: str = "Failed to create task",
     interim_tool_speech: bool = False,
+    overlay_turn: DesktopTurn | None = None,
     hardcore_scope: HardcoreActorMemory | None = None,
     hardcore: UnitySessions | None = None,
 ) -> Any:
@@ -311,6 +313,8 @@ async def _dispatch_task(
         "policy": policy_dict,
         "dialogue": dict(dialogue or {}),
     }
+    if overlay_turn is not None:
+        task_data["session_id"] = ctx.client_id
     if character_id.startswith("Cartridge_") or character_id in ("Cart_portal", "Cart_divan"):
         task_data["policy"].update(allow_voiceover=False, allow_streaming=False)
     if player_message_source:
@@ -362,6 +366,10 @@ async def _dispatch_task(
             "game_state": dict(game_state or {}),
             "dialogue": dict(dialogue or {}),
         }
+        if overlay_turn is not None:
+            server.desktop_sessions[ctx.client_id].pending = (task.uid, overlay_turn)
+            chat_event["overlay_timeline_turn"] = overlay_turn.timeline
+            chat_event["req_id"] = overlay_turn.history_id
         if hardcore_scope is not None:
             chat_event["hardcore_actor_memory"] = hardcore_scope.to_wire()
         if player_message_source:
@@ -411,7 +419,7 @@ async def _dispatch_task(
                     unity_retry_message_id,
                 )
         sent = await server.send_task_update(ctx.client_id, task)
-        if hardcore_scope is None or sent:
+        if sent or (hardcore_scope is None and overlay_turn is None):
             event_bus.emit(Events.Chat.SEND_MESSAGE, chat_event)
     else:
         await server._send_aborted_update(
@@ -502,6 +510,18 @@ class CreateTaskAction:
         context = request.get("context", {}) or {}
         req_id = request.get("req_id", None)
         hardcore = services().get_optional(UnitySessions)
+        desktop_turn = ctx.client_role == "desktop"
+        overlay_turn = None
+        if desktop_turn:
+            desktop = server.desktop_sessions.get(ctx.client_id)
+            try:
+                if desktop is None or not desktop.valid_turn(request):
+                    raise StateUnavailable("Invalid or busy Desktop dialogue")
+                overlay_turn = await asyncio.to_thread(DesktopTurn.capture, hardcore, character_id, req_id)
+            except (InvalidTimelineOperation, TimelineConflict, TimelineNotFound, StateUnavailable) as error:
+                await server._send_aborted_update(ctx.client_id, "answer", desktop.character if desktop else "",
+                    reason=str(error), req_id=req_id if isinstance(req_id, str) else None)
+                return
         has_exact_stamp = isinstance(context, dict) and "hardcore_actor_memory" in context
         if has_exact_stamp or (hardcore is not None and hardcore.active_requires_exact_actor_memory()):
             if not has_exact_stamp:
@@ -512,11 +532,6 @@ class CreateTaskAction:
                     reason="Exact Hardcore dialogue requires the timeline service", req_id=req_id)
             else:
                 await self._handle_exact(request, ctx, hardcore, data, context)
-            return
-        desktop_turn = ctx.client_role == "desktop"
-        if desktop_turn and (event_type != "answer" or character_id != "Kind"):
-            await server._send_aborted_update(ctx.client_id, event_type, character_id,
-                reason="Desktop supports only Kind dialogue", req_id=req_id)
             return
         dialogue_payload = context.get("dialogue") if isinstance(context.get("dialogue"), dict) else {}
 
@@ -590,7 +605,8 @@ class CreateTaskAction:
 
         character_stats = _get_character_stats(character_id)
 
-        game_state_payload = build_game_state_payload(context, character_id, dialogue_payload)
+        game_state_payload = (desktop.turn_state() if desktop_turn
+                              else build_game_state_payload(context, character_id, dialogue_payload))
         if not desktop_turn:
             # Runtime events are consumable by this exact turn and must never leak
             # into the persistent fallback state used by non-Unity requests.
@@ -668,13 +684,14 @@ class CreateTaskAction:
             # produces a redundant English service bubble such as
             # "kind_mita: Kind Mita asks Cappie …".
             if user_input and resolved_speaker.kind is DialogueActorKind.PLAYER:
+                history_id = overlay_turn.history_id if overlay_turn else req_id
                 event_bus.emit(Events.Server.ECHO_CHAT_MESSAGE_REQUESTED, {
                     "client_id": ctx.client_id,
                     "sender": sender,
                     "sender_kind": resolved_speaker.kind,
                     "text": str(user_input),
-                    "message_id": req_id,
-                    "presentation_message_id": ConversationMessageIds.incoming(req_id),
+                    "message_id": history_id,
+                    "presentation_message_id": ConversationMessageIds.incoming(history_id),
                     "origin_message_id": origin_message_id,
                     "character_id": character_id,
                     "participants": list(participants or []),
@@ -703,6 +720,7 @@ class CreateTaskAction:
                     if user_input and resolved_speaker.kind is DialogueActorKind.PLAYER
                     else ""
                 ),
+                overlay_turn=overlay_turn,
                 abort_reason="Failed to create task",
             )
             return

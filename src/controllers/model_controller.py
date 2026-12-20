@@ -159,7 +159,7 @@ def _timeline_effect_scope(controller):
     return timeline.runtime.writing() if timeline is not None else nullcontext()
 
 
-def _hardcore_speech_text(text):
+def _speech_text(text):
     # This first route carries only speech. The legacy inline parser sees no
     # angle-bracket command delimiters even for malformed provider markup.
     return re.sub(r"<[^<>]*>", "", str(text or "")).replace("<", "").replace(">", "").strip()
@@ -1597,6 +1597,11 @@ class ModelController(GenerationService, ModelStateService):
                 request.cancellation.raise_if_cancelled()
             perf_mark(request.trace_id, "generation.character_lock_acquired")
             timeline = getattr(self.event_writer, "timeline", None)
+            if (request.game_state or {}).get("_desktop_character"):
+                if (sessions is None or timeline is None or timeline.runtime is not sessions.runtime
+                        or request.timeline_turn is None or request.timeline_turn.character_id != char.char_id
+                        or request.game_state["_desktop_character"] != char.char_id):
+                    raise InvalidTimelineOperation("Desktop dialogue requires its selected character and timeline")
             if timeline is None:
                 if scope is not None:
                     raise InvalidTimelineOperation("Exact actor generation requires the session timeline")
@@ -1656,6 +1661,7 @@ class ModelController(GenerationService, ModelStateService):
         char_name = getattr(char, "display_name", "") or ""
         exact = request.hardcore_actor_memory is not None
         desktop_sandbox = request.desktop_sandbox_scope is not None
+        overlay = (request.game_state or {}).get("_desktop_character") == char_id
         template_id = getattr(char, "template_id", char_id) if exact else char_id
         is_game_master = char_id.casefold() == "gamemaster"
         character_profile = runtime_profile_for(char)
@@ -1716,7 +1722,7 @@ class ModelController(GenerationService, ModelStateService):
             game_state["character_world_context"] = character_world_context
 
         with self._temporary_system_infos_lock:
-            extra_system_infos = [] if desktop_sandbox else list(self._temporary_system_infos.get(char_id, ()))
+            extra_system_infos = [] if desktop_sandbox or overlay else list(self._temporary_system_infos.get(char_id, ()))
 
         cfg = getattr(self.model, "cfg", None)
 
@@ -1763,7 +1769,7 @@ class ModelController(GenerationService, ModelStateService):
             effective_capabilities["structured_output"] = True
 
         _tools_on = (
-            not exact and not desktop_sandbox and bool(self.settings.get("TOOLS_ON", True))
+            not exact and not desktop_sandbox and not overlay and bool(self.settings.get("TOOLS_ON", True))
             and not is_game_master
             and character_profile.tools_enabled
             and bool(effective_capabilities.get("tools_prompt_enabled", True))
@@ -1775,7 +1781,7 @@ class ModelController(GenerationService, ModelStateService):
         skill_mode = str(
             self.settings.get("SKILL_LOADING_MODE", "on_demand") or "on_demand"
         ).strip().lower()
-        eager_skills = not exact and not desktop_sandbox and skill_mode == "eager"
+        eager_skills = not exact and not desktop_sandbox and not overlay and skill_mode == "eager"
         _enabled_tools = [
             n for n in _ALL_TOOLS_LIST
             if self.settings.get(f"TOOL_ENABLED_{n}", _DEFAULT_TOOL_ENABLED.get(n, False))
@@ -1936,6 +1942,8 @@ class ModelController(GenerationService, ModelStateService):
                 or char.get_variable("secretExposedFirst", False)
             ) if isinstance(char, SecretExposedCharacter) else False
             has_custom_params = bool(getattr(char, "custom_params", []) or [])
+        if overlay:
+            effective_capabilities.update(desktop_overlay=True, skills=False, action_memory=False)
         if desktop_sandbox:
             effective_capabilities.update(structured_output=False, skills=False, action_memory=False,
                                           desktop_sandbox=True)
@@ -1943,7 +1951,7 @@ class ModelController(GenerationService, ModelStateService):
             settings=self.settings,
             runtime=(RuntimeCapabilities(connected=False, remote_only=True,
                                          structured_segment_exclude_fields=())
-                     if desktop_sandbox else runtime_capabilities(settings=self.settings)),
+                     if desktop_sandbox or overlay else runtime_capabilities(settings=self.settings)),
             character=SimpleNamespace(
                 secret_capable=isinstance(char, SecretExposedCharacter),
                 secret_revealed=secret_revealed,
@@ -2039,7 +2047,7 @@ class ModelController(GenerationService, ModelStateService):
             return None
 
         profile = effective_capabilities["structured_response_profile"].with_prompt_intents(
-            bool(prompt_data.support_intents)
+            not overlay and bool(prompt_data.support_intents)
         )
         cognitive_effect_changes = list(
             getattr(prompt_data, "cognitive_effect_changes", ()) or ()
@@ -2253,7 +2261,7 @@ class ModelController(GenerationService, ModelStateService):
 
             with _timeline_effect_scope(self), character_lock(char_id):
                 with perf_span(trace_id, "generation.nlp_postprocess"):
-                    processed = (_hardcore_speech_text(visible_raw) if exact or desktop_sandbox else
+                    processed = (_speech_text(visible_raw) if exact or desktop_sandbox or overlay else
                                  char.process_response_nlp_commands(
                                      visible_raw, self.settings.get("SAVE_MISSED_MEMORY", False),
                                  ))
@@ -2677,13 +2685,25 @@ class ModelController(GenerationService, ModelStateService):
             )
 
         exact = bool((capabilities or {}).get("hardcore_exact_memory"))
-        if exact:
+        overlay = bool((capabilities or {}).get("desktop_overlay"))
+        if overlay:
+            from schemas.structured_response import ResponseSegment, StructuredResponse
+
+            segments = []
+            for segment in structured.segments:
+                visual = {}
+                if parse_outcome.control_plane_trusted:
+                    visual = segment.model_dump(include={"emotions", "animations", "idle_animations", "clothes"})
+                    visual["commands"] = [c for c in segment.commands if c.lower().startswith("eye:")]
+                segments.append(ResponseSegment(text=_speech_text(segment.text), **visual))
+            structured = StructuredResponse(segments=segments)
+        elif exact:
             from schemas.structured_response import StructuredResponse
 
             gameplay = (capabilities or {}).get("hardcore_gameplay") and parse_outcome.control_plane_trusted
             segments = []
             for segment in structured.segments:
-                text = _hardcore_speech_text(segment.text)
+                text = _speech_text(segment.text)
                 if text or (gameplay and (segment.intents or segment.emotions or segment.animations or segment.idle_animations)):
                     segments.append(segment.model_copy(update={"text": text, "target": None}) if gameplay
                                     else type(segment)(text=text))
@@ -2736,7 +2756,7 @@ class ModelController(GenerationService, ModelStateService):
         # Apply and snapshot character state in a short critical section. Tool
         # execution and any follow-up provider request happen after this lock.
         with _timeline_effect_scope(self), character_lock(char_id):
-            normalized = None if exact else char.process_structured_response(
+            normalized = None if exact or overlay else char.process_structured_response(
                 structured, save_as_missed=self.settings.get("SAVE_MISSED_MEMORY", False),
             )
             if normalized is not None:
@@ -2744,7 +2764,7 @@ class ModelController(GenerationService, ModelStateService):
                 if not isinstance(normalized, StructuredResponse):
                     raise TypeError("Character postprocessing must return StructuredResponse or None")
                 structured = normalized
-            if not exact:
+            if not exact and not overlay:
                 from services.mita_stages import get_mita_stage_service
                 get_mita_stage_service().observe_response(char, structured)
             if hasattr(char, "flush_variables"):
@@ -2813,7 +2833,7 @@ class ModelController(GenerationService, ModelStateService):
         # A tool-call response is only an intermediate turn. Commit its working
         # state only when this is the final answer, so failed tools cannot leave
         # a stale plan for the next player message.
-        if capabilities.get("working_state", False):
+        if not overlay and capabilities.get("working_state", False):
             try:
                 commit_working_state, working_state_value = working_state_transition(structured)
                 if commit_working_state and working_state_value is None:

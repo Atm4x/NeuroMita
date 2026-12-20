@@ -22,6 +22,7 @@ def test_combined_registry_retains_desktop_timeline_and_game_handshake():
         assert registry.get(action) is not None
     server = SimpleNamespace(
         PROTOCOL_VERSION=1,
+        desktop_sessions={},
         declare_client_role=MagicMock(return_value="desktop"),
         owns_player_input=MagicMock(return_value=False),
         send_json=AsyncMock(),
@@ -30,6 +31,7 @@ def test_combined_registry_retains_desktop_timeline_and_game_handshake():
     asyncio.run(registry.get("hello").handle({"client_role": "desktop"}, ctx))
     reply = server.send_json.call_args.args[1]
     assert reply["client_role"] == "desktop"
+    assert reply["character"] == "Kind"
     assert reply["cartridge_protocol_version"] == reply["novel_protocol_version"] == 1
     assert reply["owns_player_input"] is False
 
@@ -60,71 +62,21 @@ def test_timeline_compression_respects_virtual_character_capabilities(profile, b
     controller._start_background_compression.assert_not_called()
 
 
-def test_desktop_kind_turn_does_not_change_game_target_or_timeline():
-    from game_connections.handlers.actions import create_task as action
-    from core.events import Events
-
-    server = SimpleNamespace(_should_block_event=MagicMock(return_value=False))
-    event_bus = MagicMock()
-    ctx = RequestContext(server, "overlay", object(), event_bus, client_role="desktop")
-    registry = MagicMock()
-    registry.get.return_value = None
-    with (
-        patch.object(action, "use", return_value=registry),
-        patch.object(action, "services") as services,
-        patch.object(action, "collect_context_images", return_value=[]),
-        patch.object(action, "_dispatch_task", new_callable=AsyncMock) as dispatch,
-    ):
-        asyncio.run(action.CreateTaskAction().handle({
-            "type": "answer",
-            "character": "Kind",
-            "req_id": "turn-1",
-            "data": {"message": "Привет"},
-        }, ctx))
-
-    services.assert_not_called()
-    registry.set_unity_target_character_id.assert_not_called()
-    assert [call.args[0] for call in event_bus.emit.call_args_list] == [
-        Events.Server.ECHO_CHAT_MESSAGE_REQUESTED,
-    ]
-    dispatch.assert_awaited_once()
-    turn = dispatch.await_args.kwargs
-    assert turn["character_id"] == "Kind"
-    assert turn["req_id"] == "turn-1"
-    assert turn["player_message_source"] == "application"
-
-
-def test_desktop_rejects_other_characters():
-    server = SimpleNamespace(_send_aborted_update=AsyncMock())
-    ctx = RequestContext(server, "overlay", object(), None, client_role="desktop")
-    asyncio.run(build_action_registry().get("create_task").handle({
-        "character": "Cappie", "req_id": "wrong-character",
-    }, ctx))
-    server._send_aborted_update.assert_awaited_once_with(
-        "overlay", "answer", "Cappie", reason="Desktop supports only Kind dialogue", req_id="wrong-character",
-    )
-
-
-@pytest.mark.parametrize("character_id,active,state,expected", [
-    ("Kind", True, {"activity": "idle"}, True),
-    ("Kind", False, {"activity": "idle"}, False),
-    ("Kind", True, {}, False),
-    ("Crazy", True, {"activity": "idle"}, False),
-])
-def test_desktop_prompt_scope(character_id, active, state, expected):
+@pytest.mark.parametrize("character_id", ["Kind", "Crazy", "Cappie", "Mila", "ShortHair", "Sleepy"])
+def test_desktop_prompt_scope(character_id):
     from controllers.prompt_controller import PromptController
-    from services.contracts import DesktopWatchService, SettingsService
-    settings = SimpleNamespace(get=lambda _key, _default=False: active)
-    watch = SimpleNamespace(desktop_state=lambda: dict(state), is_watching=lambda: False)
-    registry = SimpleNamespace(get_optional=lambda key: {
-        SettingsService: settings, DesktopWatchService: watch,
-    }.get(key))
-    with patch("controllers.prompt_controller.services", return_value=registry):
-        block = PromptController._desktop_context_for_character(character_id)
-    assert bool(block) is expected
-    if expected:
+    from game_connections.desktop_session import DesktopSession
+    session = DesktopSession("overlay", character_id)
+    session.update_state({"activity": "idle", "watching_screen": True})
+    snapshot = session.turn_state()
+    watch = SimpleNamespace(is_watching=lambda: False)
+    with patch("controllers.prompt_controller.services") as services:
+        services.return_value.get_optional.return_value = watch
+        block = PromptController._desktop_context_for_character(character_id, snapshot)
         assert "not the apartment" in block
         assert "Screen watching: off" in block
+        assert not PromptController._desktop_context_for_character(character_id, {})
+        assert not PromptController._desktop_context_for_character("Other", snapshot)
 
 
 def test_desktop_prompt_takes_priority_over_connected_apartment():
@@ -138,8 +90,10 @@ def test_desktop_prompt_takes_priority_over_connected_apartment():
     controller._build_character_environment_message = lambda *_a, **_k: {"role": "system", "content": "Apartment environment"}
     controller._build_shared_minigame_context = MagicMock()
     state = {"world_state": "Kitchen", "runtime_rules": "Open the cupboard"}
+    from game_connections.desktop_session import DesktopSession
+    state.update(DesktopSession("overlay", "Kind").turn_state())
+    original = dict(state)
     with (
-        patch.object(controller, "_desktop_context_for_character", return_value="[Desktop mode] Current location is Windows desktop"),
         patch("controllers.prompt_controller.runtime_capabilities", return_value=RuntimeCapabilities(connected=True)),
     ):
         result = controller.build(PromptBuildRequest(
@@ -150,7 +104,7 @@ def test_desktop_prompt_takes_priority_over_connected_apartment():
     assert any("[Desktop mode]" in content for content in contents)
     assert all("Kitchen" not in content and "Open the cupboard" not in content and "Apartment environment" not in content for content in contents)
     controller._build_shared_minigame_context.assert_not_called()
-    assert state == {"world_state": "Kitchen", "runtime_rules": "Open the cupboard"}
+    assert state == original
 
 
 @pytest.mark.parametrize("role,expected", [("desktop", True), ("game", False), ("", False)])

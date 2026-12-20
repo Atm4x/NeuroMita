@@ -159,6 +159,61 @@ class HardcoreModelScopeTests(unittest.TestCase):
         with self.assertRaises(InvalidTimelineOperation):
             self.controller.generate_chat(ChatGenerationRequest(character_id="Kind", user_input="bypass"))
 
+    def test_desktop_overlay_uses_selected_history_and_voice_after_return_to_sandbox(self):
+        from game_connections.desktop_session import DesktopSession, DesktopTurn
+        self.transition("back-sandbox", "resume", target_branch_id=self.sandbox.branch_id)
+        self.controller._get_game_state_for_character = Mock(side_effect=AssertionError("ambient world"))
+        self.controller._context_snapshot_lock = RLock()
+        self.controller._context_snapshot_cache = {}
+        self.controller.model.generate.return_value = LLMResponse(text='Overlay answer<StartGame id="chess"/>')
+        overlay = DesktopSession("overlay", "Kind")
+        self.f.conversation.record_message(
+            {"message_id": "foreign", "content": "private Crazy line"}, ("Crazy",),
+            actor_id="Player", player=True)
+        for text in ("selected Kind line", ""):
+            turn = DesktopTurn.capture(self.sessions, overlay.character, "r1")
+            request = ChatGenerationRequest(
+                character_id=overlay.character, user_input=text, participants=["Player", overlay.character],
+                task_uid="task-" + turn.history_id, req_id=turn.history_id, game_state=overlay.turn_state(),
+                timeline_turn=turn.timeline, timeline_initiate=not text)
+            response = self.controller.generate_chat(request)
+            self.assertEqual(response.text, "Overlay answer")
+            self.assertEqual(response.character_id, "Kind")
+            self.assertEqual(response.voice_profile["character_id"], "Kind")
+            self.assertEqual(self.controller._resolve_preset_id.call_args.args[-1], "Kind")
+            self.assertNotIn("private Crazy line", self.prompt_calls[-1])
+            self.assertNotIn("unique Alpha", self.prompt_calls[-1])
+        self.assertIn("selected Kind line", self.prompt_calls[-1])
+        self.assertEqual(self.registry.current_id(), "Crazy")
+        self.assertFalse(any("Overlay answer" in str(row) for row in self.f.runtime.timeline.messages("Crazy")))
+
+    def test_desktop_structured_reply_preserves_selected_visuals_without_game_actions(self):
+        from game_connections.desktop_session import DesktopSession, DesktopTurn
+        self.transition("back-sandbox", "resume", target_branch_id=self.sandbox.branch_id)
+        self.controller._context_snapshot_lock = RLock()
+        self.controller._context_snapshot_cache = {}
+        self.controller.preset_resolver.resolve = lambda _: SimpleNamespace(
+            capabilities={"structured_output": True}, dialect_id="")
+        self.controller.model.generate.return_value = LLMResponse(text=json.dumps({
+            "segments": [{"text": "Hi", "emotions": ["happy"], "commands": ["eye:heart", "light:on"],
+                          "animations": ["wave"], "start_game": "chess", "target": "Kind"}],
+        }))
+        overlay = DesktopSession("overlay", "Crazy")
+        turn = DesktopTurn.capture(self.sessions, overlay.character, "r1")
+        response = self.controller.generate_chat(ChatGenerationRequest(
+            character_id=overlay.character, user_input="Hello", participants=["Player", overlay.character],
+            task_uid="task-" + turn.history_id, req_id=turn.history_id, game_state=overlay.turn_state(),
+            timeline_turn=turn.timeline))
+        self.assertEqual(response.character_id, "Crazy")
+        self.assertEqual(response.voice_profile["character_id"], "Crazy")
+        self.assertEqual(response.text, "Hi")
+        segment = response.structured["segments"][0]
+        self.assertEqual(segment["emotions"], ["happy"])
+        self.assertEqual(segment["commands"], ["eye:heart"])
+        self.assertEqual(segment["animations"], ["wave"])
+        self.assertFalse(segment.get("start_game"))
+        self.assertFalse(segment.get("target"))
+
     def test_scoped_desktop_reuses_normal_model_and_history_without_game_effects(self):
         guard = self.sessions.desktop_sandbox_scope("Kind")
         hc = self.f.runtime.timeline.branch

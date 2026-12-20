@@ -18,8 +18,13 @@ class DesktopStateAction:
 
     async def handle(self, request: Dict[str, Any], ctx: RequestContext) -> None:
         server = ctx.server
-        payload = request.get("desktop_state")
-        state = payload if isinstance(payload, dict) else request
+        session = server.desktop_sessions.get(ctx.client_id)
+        state = request.get("desktop_state")
+        if (ctx.client_role != "desktop" or session is None or not session.accepts(request)
+                or not isinstance(state, dict) or not session.matches(state)):
+            await server.send_error(ctx.writer, "Invalid Desktop state route")
+            return
+        session.update_state(state)
 
         settings = services().get_optional(SettingsService)
 
@@ -28,10 +33,13 @@ class DesktopStateAction:
             logger.info("[Desktop] оверлей подключился — режим рабочего стола активен")
 
         watch = services().get_optional(DesktopWatchService)
-        effective = server.set_desktop_watch_request(ctx.client_id, state.get("watching_screen") is True)
-        desktop = watch.apply_desktop_state({**state, "watching_screen": effective}) if watch is not None else {}
+        requested = session.state["watching_screen"]
+        effective = server.set_desktop_watch_request(ctx.client_id, requested)
+        if watch is not None:
+            watch.apply_desktop_state({**session.state, "watching_screen": effective})
         await server.send_json(ctx.writer, {
             "type": "desktop_state_ack",
-            "desktop_state": desktop,
-            "watching": bool(watch.is_watching()) if watch is not None else False,
+            **session.route,
+            "desktop_state": session.state,
+            "watching": watch is not None and watch.is_watching() is True,
         })

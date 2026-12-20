@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from game_connections.desktop_session import DesktopSession, SUPPORTED_CHARACTERS
 from game_connections.handlers.registry import RequestContext
 
 
@@ -16,7 +17,20 @@ class HelloAction:
     async def handle(self, request: Dict[str, Any], ctx: RequestContext) -> None:
         server = ctx.server
         role = server.declare_client_role(ctx.client_id, request.get("client_role"))
+        selection = {}
+        if role == "desktop":
+            character = request.get("character", "Kind")
+            session = server.desktop_sessions.get(ctx.client_id)
+            if (character not in SUPPORTED_CHARACTERS or request.get("character_id", character) != character
+                    or request.get("client_role") != role or request.get("session_id", ctx.client_id) != ctx.client_id
+                    or session is not None and session.character != character):
+                await server.send_error(ctx.writer, "Invalid Desktop character or session")
+                return
+            if session is None:
+                server.desktop_sessions[ctx.client_id] = DesktopSession(ctx.client_id, character)
+            selection["character"] = character
         await server.send_json(ctx.writer, {
+            **selection,
             "type": "hello_ack",
             "protocol_version": server.PROTOCOL_VERSION,
             "cartridge_protocol_version": 1,

@@ -1420,19 +1420,16 @@ class PromptController(PromptBuilderService):
             ),
         }
     @staticmethod
-    def _desktop_context_for_character(character_id: str) -> str:
-        if character_id != "Kind":
-            return ""
-        registry = services()
-        settings = registry.get_optional(SettingsService)
-        if settings is None or settings.get("DESKTOP_MODE_ACTIVE", False) is not True:
-            return ""
-        watch = registry.get_optional(DesktopWatchService)
-        if watch is None or not watch.desktop_state():
+    def _desktop_context_for_character(character_id: str, game_state: dict) -> str:
+        if game_state.get("_desktop_character") != character_id:
             return ""
         from core.desktop_context import format_desktop_context
-        state = dict(watch.desktop_state())
-        state["watching_screen"] = watch.is_watching() is True
+        state = dict(game_state["_desktop_state"])
+        watching = False
+        if state.get("watching_screen") is True:
+            watch = services().get_optional(DesktopWatchService)
+            watching = watch is not None and watch.is_watching() is True
+        state["watching_screen"] = watching
         return format_desktop_context(state)
 
     _FIRST_ENCOUNTER_TEXT = (
@@ -1499,7 +1496,7 @@ class PromptController(PromptBuilderService):
         image_cfg = request.image_quality or {}
         separate_prompts = bool(request.separate_prompts)
         extra_system_infos = request.extra_system_infos or []
-        desktop_context = {} if desktop_sandbox else self._desktop_context_for_character(char_id)
+        desktop_context = "" if desktop_sandbox else self._desktop_context_for_character(char_id, request.game_state or {})
         game_state = {} if desktop_context else (request.game_state or {})
         character_profile = runtime_profile_for(character)
         capabilities = request.capabilities or {}

@@ -67,7 +67,9 @@ class SessionOutputTests(unittest.TestCase):
         created = manager.create_task("chat", {})
         task = manager.update_task_status(created.uid, TaskStatus.SUCCESS, result={"response": "future"})
         self.runtime.restore(self.checkpoint.event_id)
-        server = SimpleNamespace(_writer_for=lambda _client: object(), send_json=AsyncMock(return_value=True))
+        server = ChatServerNew()
+        server.active_connections["client"] = object()
+        server.send_json = AsyncMock(return_value=True)
         asyncio.run(ChatServerNew.send_task_update(server, "client", task))
         envelope = server.send_json.call_args.args[1]
         self.assertEqual(envelope["status"], "CANCELLED")
