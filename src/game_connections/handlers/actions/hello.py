@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from core.services import services
+from services.contracts import SettingsService
 from game_connections.desktop_session import DesktopSession, SUPPORTED_CHARACTERS
 from game_connections.handlers.registry import RequestContext
 
@@ -27,6 +29,13 @@ class HelloAction:
                 await server.send_error(ctx.writer, "Invalid Desktop character or session")
                 return
             if session is None:
+                if any(owner.character == character for owner in server.desktop_sessions.values()):
+                    await server.send_error(ctx.writer, "Desktop character already connected")
+                    return
+                if not server.desktop_sessions:
+                    settings = services().get_optional(SettingsService)
+                    if settings is not None and not settings.get("DESKTOP_MODE_ACTIVE", False):
+                        settings.set("DESKTOP_MODE_ACTIVE", True)
                 server.desktop_sessions[ctx.client_id] = DesktopSession(ctx.client_id, character)
             selection["character"] = character
         await server.send_json(ctx.writer, {

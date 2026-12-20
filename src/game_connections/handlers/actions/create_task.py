@@ -367,7 +367,7 @@ async def _dispatch_task(
             "dialogue": dict(dialogue or {}),
         }
         if overlay_turn is not None:
-            server.desktop_sessions[ctx.client_id].pending = (task.uid, overlay_turn)
+            server.desktop_sessions[ctx.client_id].bind(task.uid, overlay_turn)
             chat_event["overlay_timeline_turn"] = overlay_turn.timeline
             chat_event["req_id"] = overlay_turn.history_id
         if hardcore_scope is not None:
@@ -516,7 +516,18 @@ class CreateTaskAction:
             desktop = server.desktop_sessions.get(ctx.client_id)
             try:
                 if desktop is None or not desktop.valid_turn(request):
-                    raise StateUnavailable("Invalid or busy Desktop dialogue")
+                    raise StateUnavailable("Invalid Desktop dialogue")
+                desktop.expire_pending()
+                if desktop.pending is not None:
+                    uid, active = desktop.pending
+                    if active.request_id == req_id:
+                        task = use(TaskService).get_task(uid)
+                        if task and task.data["user_input"] == data["message"]:
+                            await server.send_task_update(ctx.client_id, task)
+                            return
+                    raise StateUnavailable("Desktop dialogue already in progress")
+                if req_id in desktop.seen:
+                    raise StateUnavailable("Desktop request already handled")
                 overlay_turn = await asyncio.to_thread(DesktopTurn.capture, hardcore, character_id, req_id)
             except (InvalidTimelineOperation, TimelineConflict, TimelineNotFound, StateUnavailable) as error:
                 await server._send_aborted_update(ctx.client_id, "answer", desktop.character if desktop else "",

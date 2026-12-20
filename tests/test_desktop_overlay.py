@@ -90,7 +90,7 @@ def turn(route, proactive=False):
 
 @pytest.mark.parametrize("character", ["Kind", "Crazy", "Cappie", "Mila", "ShortHair", "Sleepy"])
 @pytest.mark.parametrize("proactive", [False, True])
-def test_desktop_turn_and_reply(server, character, proactive):
+def test_desktop_turn_and_reply(server, character, proactive, tmp_path):
     route = connect(server, "a", character)
     before = list(server.active_connections["game"].packets)
     packet = turn(route, proactive)
@@ -114,7 +114,9 @@ def test_desktop_turn_and_reply(server, character, proactive):
     if not proactive:
         assert payload["presentation_message_id"] == "in:" + chat["req_id"]
     assert chat["game_state"]["_desktop_character"] == character
-    result = {"response": character, "voiceover_path": character + ".wav"}
+    audio = tmp_path / (character + ".wav")
+    audio.write_bytes(b"synthetic test artifact")
+    result = {"response": character, "voiceover_path": str(audio)}
     task = server.tasks.update_task_status(update["uid"], TaskStatus.SUCCESS, result=result)
     assert asyncio.run(server.send_task_update("a", task))
     assert server.active_connections["a"].packets[-1]["body"]["result"] == result
@@ -230,10 +232,13 @@ def test_desktop_ambiguous_context_rejected_before_echo(server, reason):
 def test_desktop_fresh_connection_must_negotiate_its_own_route(server):
     old = connect(server, "a", "Cappie")
     assert send(server, "b", **turn(old))["type"] == "error"
-    connect(server, "b", "Cappie")
-    assert send(server, "b", **turn(old))["status"] == "ABORTED"
+    assert send(server, "b", action="hello", client_role="desktop", character="Cappie")["type"] == "error"
     for field in old:
         packet = turn(old)
         del packet[field]
         assert send(server, "a", **packet)["status"] == "ABORTED"
+    with patch("core.services.services"):
+        server._forget_client_state("a")
+    connect(server, "b", "Cappie")
+    assert send(server, "b", **turn(old))["status"] == "ABORTED"
     server.event_bus.emit.assert_not_called()

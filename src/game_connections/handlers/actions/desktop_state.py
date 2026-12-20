@@ -4,8 +4,8 @@ from typing import Any, Dict
 
 from core.services import services
 from game_connections.handlers.registry import RequestContext
-from main_logger import logger
-from services.contracts import DesktopWatchService, SettingsService
+from services.contracts import DesktopWatchService
+from services.unity_sessions import UnitySessions
 
 
 class DesktopStateAction:
@@ -21,19 +21,15 @@ class DesktopStateAction:
         session = server.desktop_sessions.get(ctx.client_id)
         state = request.get("desktop_state")
         if (ctx.client_role != "desktop" or session is None or not session.accepts(request)
-                or not isinstance(state, dict) or not session.matches(state)):
+                or not isinstance(state, dict) or not session.matches(state)
+                or type(state.get("watching_screen")) is not bool):
             await server.send_error(ctx.writer, "Invalid Desktop state route")
             return
         session.update_state(state)
 
-        settings = services().get_optional(SettingsService)
-
-        if settings is not None and not settings.get("DESKTOP_MODE_ACTIVE", False):
-            settings.set("DESKTOP_MODE_ACTIVE", True)
-            logger.info("[Desktop] оверлей подключился — режим рабочего стола активен")
-
         watch = services().get_optional(DesktopWatchService)
-        requested = session.state["watching_screen"]
+        sessions = services().get_optional(UnitySessions)
+        requested = session.state["watching_screen"] and session.can_watch(sessions)
         effective = server.set_desktop_watch_request(ctx.client_id, requested)
         if watch is not None:
             watch.apply_desktop_state({**session.state, "watching_screen": effective})

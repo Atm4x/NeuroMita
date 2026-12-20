@@ -18,7 +18,7 @@ from core.task_supervisor import task_supervisor
 from managers.task_manager import TaskStatus
 import uuid
 
-from game_connections.desktop_session import DesktopSession
+from game_connections.desktop_session import DesktopSession, UNITY_LINE_LIMIT
 from game_connections.handlers import build_action_registry
 from game_connections.handlers.registry import RequestContext
 
@@ -73,6 +73,7 @@ class ChatServerNew:
         # Роль подключения: кто вправе принимать голос игрока. Объявляется
         # рукопожатием (action=hello) или полем client_role в первом запросе.
         self.client_roles: Dict[str, str] = {}
+        self._awaiting_first_packet: set[str] = set()
         self.desktop_sessions: dict[str, DesktopSession] = {}
         # Таблицы подключений меняет цикл событий сервера, а читают их GUI и
         # поток ASR — «кому отдать распознанную фразу» спрашивают оттуда.
@@ -205,8 +206,8 @@ class ChatServerNew:
 
         with self._clients_lock:
             self.active_connections[client_id] = writer
+            self._awaiting_first_packet.add(client_id)
         self.client_tasks[client_id] = set()
-        self._notify_connection_changed(True, client_id)
 
         try:
             while self.running:
@@ -255,6 +256,8 @@ class ChatServerNew:
         except Exception as e:
             logger.error(f"Ошибка в handle_client: {format_exception(e)}", exc_info=True)
         finally:
+            with self._clients_lock:
+                self._awaiting_first_packet.discard(client_id)
             self._forget_client_state(client_id)
 
             try:
@@ -272,7 +275,6 @@ class ChatServerNew:
             self.active_connections.pop(client_id, None)
             self.desktop_sessions.pop(client_id, None)
             was_desktop = self.client_roles.pop(client_id, None) == self.DESKTOP_ROLE
-            desktop_alive = any(role == self.DESKTOP_ROLE for role in self.client_roles.values())
         if was_desktop:
             requested = self.set_desktop_watch_request(client_id, False)
             from core.services import services
@@ -280,7 +282,7 @@ class ChatServerNew:
             watch = services().get_optional(DesktopWatchService)
             if watch is not None:
                 watch.apply_desktop_state({"watching_screen": requested})
-            if not desktop_alive:
+            if not self.desktop_sessions and not requested:
                 self._deactivate_desktop_mode()
         self.client_tasks.pop(client_id, None)
         self.last_participants.pop(client_id, None)
@@ -300,6 +302,20 @@ class ChatServerNew:
                 self._desktop_watch_requests[client_id] = True
             return any(self._desktop_watch_requests.values())
 
+    def _recheck_desktop_watch(self) -> None:
+        from core.services import services
+        from services.contracts import DesktopWatchService
+        from services.unity_sessions import UnitySessions
+
+        sessions = services().get_optional(UnitySessions)
+        for client_id, overlay in self.desktop_sessions.items():
+            if overlay.state.get("watching_screen") and not overlay.can_watch(sessions):
+                overlay.state["watching_screen"] = False
+                effective = self.set_desktop_watch_request(client_id, False)
+                watch = services().get_optional(DesktopWatchService)
+                if watch is not None and not effective:
+                    watch.apply_desktop_state({"watching_screen": False})
+
     def _deactivate_desktop_mode(self) -> None:
         from core.services import services
         from services.contracts import SettingsService
@@ -310,6 +326,7 @@ class ChatServerNew:
 
         settings.set("DESKTOP_MODE_ACTIVE", False)
         logger.info("[Desktop] overlay closed - desktop mode off")
+
     async def process_request(self, request: Dict[str, Any], client_id: str):
         from core.state_barrier import external_state_operation
         with external_state_operation(getattr(self, "_state_owner", None)):
@@ -348,9 +365,16 @@ class ChatServerNew:
                 or (isinstance(request.get("context"), dict) and request["context"].get("desktop_mode"))):
             await self.send_error(writer, "Desktop requires a dedicated connection")
             return
+        if (role != self.DESKTOP_ROLE and action == "create_task"
+                and any(s.character == request.get("character") for s in self.desktop_sessions.values())):
+            await self._send_aborted_update(client_id, request.get("type"), request["character"],
+                                            reason="Character is on Desktop", req_id=request.get("req_id"))
+            return
         ctx = RequestContext(server=self, client_id=client_id, writer=writer, event_bus=self.event_bus, client_role=role)
         try:
             await handler.handle(request, ctx)
+            if action == "timeline" and self.desktop_sessions:
+                self._recheck_desktop_watch()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -422,7 +446,10 @@ class ChatServerNew:
         from services.unity_sessions import UnitySessions
 
         session = self.desktop_sessions.get(client_id)
-        if session is None or session.pending is None:
+        if session is None:
+            return False
+        session.expire_pending()
+        if session.pending is None:
             return False
         uid, turn = session.pending
         if (task.uid != uid or task.data.get("client_id") != client_id
@@ -443,9 +470,8 @@ class ChatServerNew:
                 sessions.assert_desktop_sandbox_write_scope(turn.scope)
                 yield
 
-        body = task.to_dict()
-        message = dict(session.route, type="task_update", uid=uid, status=body["status"], body=body)
-        terminal = body["status"] not in (TaskStatus.PENDING.value, TaskStatus.VOICING.value)
+        message = session.task_update(task)
+        terminal = message["status"] not in (TaskStatus.PENDING.value, TaskStatus.VOICING.value)
         if terminal:
             session.pending = None
         try:
@@ -506,7 +532,13 @@ class ChatServerNew:
 
     async def send_json(self, writer: asyncio.StreamWriter, data: Dict[str, Any], *, guard=None) -> bool:
         try:
-            payload = json.dumps(data).encode("utf-8")
+            desktop = data.get("client_role") == self.DESKTOP_ROLE and data.get("type") == "task_update"
+            line = json.dumps(data, ensure_ascii=not desktop)
+            if desktop and len(line.encode("utf-16-le")) // 2 > UNITY_LINE_LIMIT:
+                await self.send_json(writer, {"type": "error", "req_id": data["body"]["data"].get("req_id"),
+                                              "error": "Desktop reply exceeds Unity line limit"})
+                return False
+            payload = line.encode("utf-8")
             with guard() if guard is not None else nullcontext():
                 writer.write(payload)
                 writer.write(b"\n")
@@ -594,7 +626,8 @@ class ChatServerNew:
 
         async def _push():
             writer = self._writer_for(client_id)
-            if writer is not None and client_id not in self.desktop_sessions:
+            if (writer is not None and client_id not in self._awaiting_first_packet
+                    and self.client_roles.get(client_id) != self.DESKTOP_ROLE):
                 await self.send_json(writer, payload)
 
         try:
@@ -615,7 +648,7 @@ class ChatServerNew:
         async def _push():
             with self._clients_lock:
                 writers = [writer for cid, writer in self.active_connections.items()
-                           if self.client_roles.get(cid) != self.DESKTOP_ROLE]
+                           if cid not in self._awaiting_first_packet and self.client_roles.get(cid) != self.DESKTOP_ROLE]
             if not writers:
                 return
             await asyncio.gather(*(self.send_json(w, payload) for w in writers), return_exceptions=True)
@@ -648,7 +681,7 @@ class ChatServerNew:
             return [
                 (cid, self.client_roles.get(cid, ""))
                 for cid, writer in self.active_connections.items()
-                if self._writer_is_live(writer)
+                if cid not in self._awaiting_first_packet and self._writer_is_live(writer)
             ]
 
     @staticmethod
@@ -674,7 +707,9 @@ class ChatServerNew:
         value = str(role or "").strip().lower()
         with self._clients_lock:
             current = self.client_roles.get(client_id, "")
-            if not value or current == value:
+            first = client_id in self._awaiting_first_packet
+            self._awaiting_first_packet.discard(client_id)
+            if not first and (not value or current == value):
                 return current
             if current:
                 logger.warning(
@@ -774,7 +809,7 @@ class ChatServerNew:
         target = str(client_id or "")
 
         async def _push() -> bool:
-            if target in self.desktop_sessions:
+            if target in self._awaiting_first_packet or self.client_roles.get(target) == self.DESKTOP_ROLE:
                 return False
             writer = self._writer_for(target) if target else None
             if writer is None:
