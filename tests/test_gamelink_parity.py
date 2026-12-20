@@ -295,3 +295,86 @@ def test_empty_late_cannot_cover_missing_evidence_or_stale_writes(early, mutate)
     mutate({r["name"]: r for r in early["rows"]})
     with pytest.raises(ValueError):
         parity.validate(early, early["manifest"], "python")
+
+
+@pytest.fixture
+def personal_history(runs):
+    # Rust records the admitted reaction as a private UnityEvent keyed by req_id.
+    rows = deepcopy(runs[0]["rows"])
+    index = {r["name"]: r for r in rows}
+    turn = index["personal-a"]
+    packet = turn["packet"]
+    scope = packet["context"]["hardcore_actor_memory"]
+    owner = turn["calls"][0]["owner"]
+    event = dict(id=packet["req_id"], session=scope["session_id"], branch=scope["branch_id"],
+                 kind="UnityEvent", actor=None, payload={"text": "[Combat] ONLY_KIND"},
+                 observers=[owner], links=[], sequence=2, time=1797768000)
+    turn["history"] = [event]
+    turn["views"][owner] = [event["id"]]
+    return index
+
+
+def test_private_reaction_is_visible_only_to_its_confirmed_owner(personal_history):
+    index = personal_history
+    turn = index["personal-a"]
+    owner = turn["calls"][0]["owner"]
+    assert owner == parity._hardcore_owner(turn["packet"]["context"]["hardcore_actor_memory"])
+    assert owner != index["personal-b"]["calls"][0]["owner"]
+    assert owner != index["fresh"]["calls"][0]["owner"]
+    assert not parity.findings(list(index.values()))
+
+
+@pytest.mark.parametrize("recipient", ["personal-b", "fresh", "Kind", "Crazy", "arbitrary"])
+@pytest.mark.parametrize("where", ["observers", "views", "both", "including-call"])
+def test_other_instance_epoch_or_template_cannot_claim_private_reaction(personal_history, recipient, where):
+    index = personal_history
+    turn = index["personal-a"]
+    event = turn["history"][0]
+    target = index[recipient]["calls"][0]["owner"] if recipient in index else recipient
+    if where != "views":
+        event["observers"] = [target]
+    if where != "observers":
+        turn["views"][turn["calls"][0]["owner"]] = []
+        turn["views"][target] = [event["id"]]
+    if where == "including-call":
+        turn["calls"][0]["owner"] = target
+    assert f"personal-a: history leak to {target}" in parity.findings(list(index.values()))
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda r: r["calls"].clear(),
+    lambda r: r["calls"][0].pop("request"),
+    lambda r: r["calls"][0].update(request="unrelated"),
+    lambda r: r["packet"].pop("req_id"),
+    lambda r: r["packet"]["data"].pop("reaction_events"),
+    lambda r: r["packet"]["data"]["reaction_events"][0].update(observers=[]),
+    lambda r: r["packet"]["context"]["dialogue"].update(responder_actor_id=parity.ident("b")),
+    lambda r: r["frames"][0]["body"]["data"].update(req_id="unrelated"),
+    lambda r: r["history"][0]["payload"].update(text="SECRET_CRAZY"),
+    lambda r: r["history"][0]["payload"].update(text="HIDDEN_EMPTY"),
+    lambda r: r["history"][0].update(session="wrong-session"),
+    lambda r: r["history"][0].update(branch="wrong-branch"),
+    lambda r: r["history"][0].update(id="wrong-request"),
+    lambda r: r["history"][0]["observers"].clear(),
+    lambda r: r["views"][r["calls"][0]["owner"]].clear(),
+    lambda r: r["history"][0]["observers"].append("Kind"),
+    lambda r: r["views"]["Kind"].append(r["history"][0]["id"]),
+    lambda r: r["history"][0]["observers"].append(r["calls"][0]["owner"]),
+    lambda r: r["views"][r["calls"][0]["owner"]].append(r["history"][0]["id"]),
+])
+def test_private_reaction_requires_request_and_both_audiences(personal_history, mutate):
+    mutate(personal_history["personal-a"])
+    issues = parity._history_checks(list(personal_history.values()))
+    assert any(issue.startswith("personal-a:") for issue in issues)
+
+
+def test_matching_forged_epoch_in_all_recipients_still_requires_binding(personal_history):
+    turn = personal_history["personal-a"]
+    scope = turn["packet"]["context"]["hardcore_actor_memory"]
+    scope["epoch"] += 1
+    turn["frames"][0]["body"]["data"]["hardcore_actor_memory"] = deepcopy(scope)
+    forged = parity._hardcore_owner(scope)
+    turn["calls"][0]["owner"] = forged
+    turn["views"] = {forged: [turn["history"][0]["id"]]}
+    turn["history"][0]["observers"] = [forged]
+    assert f"personal-a: history leak to {forged}" in parity._history_checks(list(personal_history.values()))

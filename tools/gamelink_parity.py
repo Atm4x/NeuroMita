@@ -383,6 +383,14 @@ def _task_key(value):
     return _uuid(value.removeprefix("abrt_")) if isinstance(value, str) else value
 
 
+def _hardcore_owner(scope):
+    """UnitySessions.HardcoreActorMemory.owner_id over the original wire strings."""
+    key = json.dumps(dict(session_id=scope["session_id"], instance_id=scope["actor_instance_id"]),
+                     sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return f"hc_actor_{hashlib.sha256(key.encode()).hexdigest()}_{scope['epoch']}"
+
+
+
 class _Identities:
     """Bind declarations, never invent a binding for a dangling reference."""
 
@@ -397,11 +405,7 @@ class _Identities:
             request = _uuid(packet.get("req_id"))
             scope = packet.get("context", {}).get("hardcore_actor_memory")
             if scope:
-                # Match UnitySessions' session/instance/epoch identity, never the template.
-                key = json.dumps(dict(session_id=scope["session_id"], instance_id=scope["actor_instance_id"]),
-                                 sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-                owner = f"hc_actor_{hashlib.sha256(key.encode()).hexdigest()}_{scope['epoch']}"
-                self.owners[owner] = scope
+                self.owners[_hardcore_owner(scope)] = scope
             for i, frame in enumerate(row["frames"]):
                 body = frame.get("body") or {}
                 if frame.get("type") == "hello_ack":
@@ -741,9 +745,101 @@ def validate(trace, manifest, engine, *, prefix=False):
     _early_cancellation(trace["rows"])
 
 
+def _requested_owner(turn, binding):
+    """A template or a provider's claim alone cannot grant history access."""
+    packet = turn["packet"]
+    context = packet.get("context", {})
+    scope = context.get("hardcore_actor_memory")
+    request = packet.get("req_id")
+    bound = binding["frames"][0]
+    stamp = bound.get("body", {})
+    if not scope or not request or len(turn["calls"]) != 1 or not turn["frames"]:
+        return None
+    actor = scope.get("actor_instance_id")
+    template = scope.get("character_id")
+    epoch = scope.get("epoch")
+    if (not actor or not template or type(epoch) is not int or not 0 <= epoch <= 2_147_483_647
+            or not scope.get("session_id") or not scope.get("branch_id")
+            or packet.get("action") != "create_task" or packet.get("character") != template
+            or context.get("dialogue", {}).get("responder_actor_id") != actor
+            or turn["owner"] != turn["client"] or turn["branch"] != scope["branch_id"]
+            or bound.get("type") != "timeline_result" or bound.get("ok") is not True
+            or bound.get("req_id") != binding["packet"]["req_id"]
+            or binding["packet"]["actor_id"] != actor or stamp.get("actor_id") != actor
+            or stamp.get("template_id") != template or type(stamp.get("epoch")) is not int
+            or stamp["epoch"] != epoch or any(stamp.get(k) != scope[k] for k in ("session_id", "branch_id"))):
+        return None
+    owner = _hardcore_owner(scope)
+    call = turn["calls"][0]
+    frame = turn["frames"][0]
+    data = frame.get("body", {}).get("data", {})
+    if (call.get("request") != request or call.get("owner") != owner
+            or frame.get("type") != "task_update" or frame.get("status") not in ("PENDING", "SUCCESS")
+            or data.get("req_id") != request or data.get("character") != template
+            or canonical(data.get("hardcore_actor_memory")) != canonical(scope)):
+        return None
+    return owner
+
+
+def _history_checks(rows):
+    # Check raw owners before replacing per-run identifiers with comparison labels.
+    failures = []
+    index = {r["name"]: r for r in rows}
+    owners = {}
+    for turn, binding in (("personal-a", "a"), ("personal-b", "b"), ("fresh", "revived")):
+        owners[turn] = _requested_owner(index[turn], index[binding])
+        if not owners[turn]:
+            failures.append(f"{turn}: unverified exact owner or request")
+
+    for row in rows:
+        name = row["name"]
+        source = row["packet"].get("source", name)
+        if name == "death":
+            source = "personal-a"
+        packet = index[source]["packet"]
+        scope = packet.get("context", {}).get("hardcore_actor_memory")
+        owner = owners.get(source)
+        visible = defaultdict(list)
+        for actor, keys in row["views"].items():
+            for key in keys:
+                visible[_uuid(key)].append(actor)
+        for event in row["history"]:
+            key = _uuid(event["id"])
+            views = visible.pop(key, [])
+            observers = event["observers"]
+            if sorted(views) != sorted(observers) or len(set(observers)) != len(observers):
+                failures.append(f"{name}: observers and views disagree or repeat")
+            if source in owners and (not owner or observers != [owner] or views != [owner]
+                                     or _uuid(event["session"]) != _uuid(scope["session_id"])
+                                     or _uuid(event["branch"]) != _uuid(scope["branch_id"])):
+                failures.append(f"{name}: history not restricted to requested owner")
+
+            text = canonical(event["payload"])
+            for actor in set(observers) | set(views):
+                leak = "HIDDEN_EMPTY" in text
+                for token, template in (("ONLY_KIND", "Kind"), ("SECRET_CRAZY", "Crazy")):
+                    if token not in text:
+                        continue
+                    if scope or source in owners:
+                        requested = any(item.get("reason_content") == token and template in item.get("observers", [])
+                                        for item in packet.get("data", {}).get("reaction_events", []))
+                        allowed = (owner and actor == owner and packet.get("character") == template
+                                   and requested and packet.get("type") == "react" and name == source
+                                   and event["kind"] == "UnityEvent" and key == _uuid(packet.get("req_id")))
+                    else:
+                        allowed = actor == template and packet.get("character") == template
+                    leak |= not allowed
+                if leak:
+                    failures.append(f"{name}: history leak to {actor}")
+        if visible:
+            failures.append(f"{name}: view references missing history")
+    return failures
+
+
+
 def findings(rows):
     early = _early_cancellation(rows)
-    failures = _delivery_checks(rows)
+    failures = _delivery_checks(rows) + _history_checks(rows)
     rows = normalized(rows)
     index = {row["name"]: row for row in rows}
 
@@ -811,12 +907,6 @@ def findings(rows):
               "inconsistent task chronology")
         check(name, not any(e.get("time_regressed") for e in row["history"]), "event time regressed")
         check(name, "HIDDEN_EMPTY" not in messages(name), "hidden event in prompt")
-        for event in row["history"]:
-            for actor, known in row["views"].items():
-                if event["id"] in known:
-                    text = canonical(event["payload"])
-                    check(name, "HIDDEN_EMPTY" not in text and ("ONLY_KIND" not in text or actor == "Kind")
-                          and ("SECRET_CRAZY" not in text or actor == "Crazy"), f"history leak to {actor}")
     for name in ("trusted", "object", "nested"):
         system = canonical([m for call in index[name]["calls"] for m in call["messages"] if m["role"] == "system"])
         expected = 1 if name == "trusted" else 0
