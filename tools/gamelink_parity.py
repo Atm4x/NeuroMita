@@ -369,44 +369,257 @@ def canonical(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True)
 
 
-def normalized(rows):
-    # Only IDs issued by the runtime. Never rewrite a request, actor or template ID.
-    ids, times = {}, {}
+def _uuid(value):
+    """Only call at identity fields. Text, prompt fragments and effects are opaque."""
+    if isinstance(value, str) and len(value) in (32, 36):
+        try:
+            return uuid.UUID(value).hex
+        except ValueError:
+            pass
+    return value
 
-    def visit(value, field=""):
-        if isinstance(value, dict):
-            return {key: visit(value[key], "view_ids" if field == "views" else key) for key in sorted(value)}
-        if isinstance(value, list):
-            return [visit(item, field) for item in value]
-        if field in ("created_at", "updated_at", "time") and value and not isinstance(value, bool):
-            return times.setdefault(value, f"@time:{len(times)}")
-        if isinstance(value, str) and value in ids and field in (
-                "uid", "task_uid", "id", "event_id", "reset_event_id", "session", "session_id", "branch",
-                "branch_id", "expected_branch_id", "source_branch_id", "target_branch_id", "target_session_id",
-                "checkpoint_id", "links", "view_ids"):
-            return ids[value]
-        return value
 
+def _task_key(value):
+    return _uuid(value.removeprefix("abrt_")) if isinstance(value, str) else value
+
+
+class _Identities:
+    """Bind declarations, never invent a binding for a dangling reference."""
+
+    def __init__(self, rows, sandbox):
+        self.names = defaultdict(dict)
+        self.owners = {}
+        self.bind("branch", sandbox, "sandbox")
+        requests = {_uuid(r.get("packet", {}).get("req_id")) for r in rows}
+        for index, row in enumerate(rows):
+            step = row.get("name", str(index))
+            packet = row.get("packet", {})
+            request = _uuid(packet.get("req_id"))
+            scope = packet.get("context", {}).get("hardcore_actor_memory")
+            if scope:
+                # Match UnitySessions' session/instance/epoch identity, never the template.
+                key = json.dumps(dict(session_id=scope["session_id"], instance_id=scope["actor_instance_id"]),
+                                 sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                owner = f"hc_actor_{hashlib.sha256(key.encode()).hexdigest()}_{scope['epoch']}"
+                self.owners[owner] = scope
+            for i, frame in enumerate(row["frames"]):
+                body = frame.get("body") or {}
+                if frame.get("type") == "hello_ack":
+                    self.bind("connection", frame.get("session_id"), row["client"])
+                if frame.get("type") == "timeline_result" and frame.get("ok") is True:
+                    for kind in ("branch", "session"):
+                        self.bind(kind, body.get(f"target_{kind}_id"), "target")
+                uid = _task_key(frame.get("uid"))
+                if uid and (uid not in requests or uid == request):
+                    self.bind("task", uid, f"{step}/{i}")
+            for i, event in enumerate(row["history"]):
+                if _uuid(event["branch"]) == _uuid(sandbox):
+                    self.bind("session", event["session"], "sandbox")
+                self.bind("event", event["id"], f"{step}/{i}")
+
+    def bind(self, kind, value, origin):
+        if not value:
+            return
+        names = self.names[kind]
+        key = _uuid(value)
+        label = f"@{kind}:{origin}"
+        # A second ID for the same target must not get the same label.
+        if label not in names.values():
+            names.setdefault(key, label)
+
+    def ref(self, kind, value):
+        key = _task_key(value) if kind == "task" else _uuid(value)
+        return self.names[kind].get(key, key)
+
+    def owner(self, value):
+        scope = self.owners.get(value)
+        if not scope:
+            return value
+        return canonical(["actor", self.ref("session", scope["session_id"]),
+                          _uuid(scope["actor_instance_id"]), scope["epoch"]])
+
+    def fields(self, data):
+        # Only known protocol envelopes participate in identity substitution.
+        for key in ("expected_branch_id", "source_branch_id", "target_branch_id", "branch_id"):
+            if key in data:
+                data[key] = self.ref("branch", data[key])
+        for key in ("session_id", "target_session_id"):
+            if key in data:
+                data[key] = self.ref("session", data[key])
+        for key in ("reset_event_id", "checkpoint_id", "reply_to", "message_id", "event_id"):
+            if key in data:
+                data[key] = self.ref("event", data[key])
+        for key in ("snapshot_id", "operation_id", "death_id", "actor_id", "actor_instance_id",
+                    "request_id", "req_id"):
+            if key in data:
+                data[key] = _uuid(data[key])
+        for key in ("snapshot", "source_snapshot", "initial_world", "target", "source", "intent",
+                    "hardcore_actor_memory", "context"):
+            if isinstance(data.get(key), dict):
+                self.fields(data[key])
+
+
+def _timestamp(value):
+    if type(value) in (int, float):
+        return value / 1000 if value > 10**11 else value
+    return datetime.datetime.fromisoformat(value).timestamp()
+
+
+def _task_frame(frame, ids, clocks):
+    body = frame["body"]
+    task = frame["uid"] = ids.ref("task", frame["uid"])
+    body["uid"] = ids.ref("task", body["uid"])
+    data = body["data"]
+    ids.fields(data)
+    if "client_id" in data:
+        data["client_id"] = ids.ref("connection", data["client_id"])
+
+    # Absolute clocks and provider revision counters differ. Preserve regressions,
+    # creation identity and every queued update, including repeated PENDING frames.
+    created = _timestamp(body.pop("created_at"))
+    updated = _timestamp(body.pop("updated_at"))
+    revision = body.pop("revision", 0)
+    birth, previous, version = clocks.get(task, (created, created, 0))
+    if created != birth or updated < max(created, previous) or revision < version:
+        body["time_regressed"] = True
+    clocks[task] = birth, updated, revision
+
+    result = body.get("result")
+    if result is None and frame["status"] == "PENDING":
+        body["result"] = {}
+    if isinstance(result, dict):
+        ids.fields(result)
+        if isinstance(result.get("response"), str) and result.get("segments") == [{"text": result["response"]}]:
+            del result["segments"]
+
+
+def _frame(frame, ids, clocks):
+    kind = frame.get("type")
+    if kind == "hello_ack":
+        frame["session_id"] = ids.ref("connection", frame["session_id"])
+    elif kind == "task_update":
+        _task_frame(frame, ids, clocks)
+    elif kind == "timeline_result":
+        frame["req_id"] = _uuid(frame["req_id"])
+        body = frame.get("body", {})
+        ids.fields(body)
+        if body.get("reconnect") is False:
+            del body["reconnect"]
+        if frame.get("ok") is False and frame.get("error") in ("TimelineError", "InvalidTimelineOperation"):
+            reason = frame.get("message", "").removeprefix("invalid timeline operation: ")
+            if reason:
+                frame["error"] = "timeline_rejection"
+                frame["message"] = reason[0].lower() + reason[1:]
+    elif "uid" in frame:
+        frame["uid"] = ids.ref("task", frame["uid"])
+
+
+def _prompt_message(message):
+    # The single plain-text part has no attachment or segment metadata.
+    parts = message["content"]
+    if (isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict)
+            and set(parts[0]) == {"type", "text"} and parts[0]["type"] == "text"
+            and isinstance(parts[0]["text"], str)):
+        message["content"] = parts[0]["text"]
+    if "time" in message:
+        _timestamp(message.pop("time"))
+
+
+def _delivery_checks(rows):
+    failures = []
+    tasks = {}
+    connections = {}
+    requests = {}
+    owner = ""
     for row in rows:
+        name, client, packet = row["name"], row["client"], row["packet"]
+        requests[name] = packet
+        source = requests[packet["source"]] if packet.get("control") == "complete" else packet
+        if packet.get("control") == "disconnect" and client == owner:
+            owner = ""
         for frame in row["frames"]:
-            uid = frame.get("uid")
-            if uid and uuid.UUID(uid.removeprefix("abrt_")).version == 4:
-                ids.setdefault(uid, ("abrt_" if uid.startswith("abrt_") else "") + f"@uid:{len(ids)}")
+            if frame.get("type") == "hello_ack":
+                key = _uuid(frame.get("session_id"))
+                if not key or connections.setdefault(key, client) != client:
+                    failures.append(f"{name}: connection identity reused")
+                if frame.get("client_role") != packet.get("client_role"):
+                    failures.append(f"{name}: wrong role")
+                if frame.get("owns_player_input") is True:
+                    owner = client
+            if frame.get("type") != "task_update":
+                continue
+            body = frame["body"]
+            data = body["data"]
+            uid, request = _task_key(frame["uid"]), _uuid(data.get("req_id"))
+            if (not uid or uid != _task_key(body["uid"]) or frame["status"] != body["status"]
+                    or request != _uuid(source.get("req_id")) or tasks.setdefault(uid, request) != request):
+                failures.append(f"{name}: inconsistent task identity or status")
+            if "client_id" in data and connections.get(_uuid(data["client_id"])) != client:
+                failures.append(f"{name}: wrong task recipient")
+            if frame["status"] in ("ABORTED", "CANCELLED", "PENDING") and body.get("result"):
+                failures.append(f"{name}: result exposed before acceptance")
+            if frame["status"] == "SUCCESS" and (body.get("result") or {}).get("response") != STUB["response"]:
+                failures.append(f"{name}: wrong synthetic result")
+        if owner != row["owner"]:
+            failures.append(f"{name}: owner disagrees with handshake")
+    return failures
+
+
+
+def normalized(rows, sandbox=None):
+    """Project a copy. List order and multiplicity are evidence, not sorting keys."""
+    if sandbox is None and rows:
+        sandbox = rows[0].get("branch")
+    ids = _Identities(rows, sandbox)
+    clocks, last_event = {}, {}
+    # Copy each wire occurrence independently, even when a test shares a frame object.
+    result = json.loads(canonical(rows))
+    for row in result:
+        if "branch" in row:
+            row["branch"] = ids.ref("branch", row["branch"])
+        packet = row.get("packet", {})
+        ids.fields(packet)
+        if "task_uid" in packet:
+            packet["task_uid"] = ids.ref("task", packet["task_uid"])
+        for frames in [row["frames"], *row.get("other_frames", {}).values()]:
+            for frame in frames:
+                _frame(frame, ids, clocks)
+        for call in row.get("calls", []):
+            call["owner"] = ids.owner(call["owner"])
+            for message in call["before"] + call["messages"]:
+                _prompt_message(message)
         for event in row["history"]:
-            for key in ("id", "session", "branch"):
-                value = event[key]
-                if uuid.UUID(value).version == 4 or (key == "id" and uuid.UUID(value).version == 5):
-                    ids.setdefault(value, f"@id:{len(ids)}")
-    return visit(rows)
+            event["id"] = ids.ref("event", event["id"])
+            event["session"] = ids.ref("session", event["session"])
+            branch = event["branch"] = ids.ref("branch", event["branch"])
+            timestamp = _timestamp(event.pop("time"))
+            if timestamp < last_event.get(branch, timestamp):
+                event["time_regressed"] = True
+            last_event[branch] = timestamp
+            event["actor"] = ids.owner(event["actor"])
+            event["observers"] = sorted(ids.owner(actor) for actor in event["observers"])
+            event["links"] = [[relation, ids.ref("event", target)] for relation, target in event["links"]]
+            ids.fields(event["payload"])
+        if "views" in row:
+            row["views"] = {ids.owner(actor): [ids.ref("event", key) for key in keys]
+                            for actor, keys in row["views"].items() if keys}
+    return result
 
 
-def validate(trace, manifest, engine):
+
+def validate(trace, manifest, engine, *, prefix=False):
     if trace["engine"] != engine or canonical(trace["manifest"]) != canonical(manifest):
         raise ValueError(f"{engine}: wrong engine or manifest")
     variables = {"sandbox": trace["sandbox"]}
     if not variables["sandbox"] or canonical(manifest["steps"]) != canonical(corpus()):
         raise ValueError("wrong sandbox or corpus")
-    for step, row in zip(manifest["steps"], trace["rows"], strict=True):
+    steps = manifest["steps"]
+    if prefix:
+        if not 0 < len(trace["rows"]) <= len(steps):
+            raise ValueError("invalid journal length")
+        steps = steps[:len(trace["rows"])]
+    audiences = {"Kind", "Crazy", "Cappie"}
+    for step, row in zip(steps, trace["rows"], strict=True):
         name = step["name"]
         if (row["name"] != name or row["client"] != step["client"]
                 or canonical(row["packet"]) != canonical(resolve(step["packet"], variables))):
@@ -423,11 +636,15 @@ def validate(trace, manifest, engine):
                     or not all(call[k] and all("role" in m and "content" in m for m in call[k])
                                for k in ("before", "messages"))):
                 raise ValueError(f"{engine}: incomplete prompt at {name}")
+            audiences.add(call["owner"])
+        if not audiences <= row["views"].keys() or any(not isinstance(v, list) for v in row["views"].values()):
+            raise ValueError(f"{engine}: missing audience at {name}")
         bind(name, row["frames"], variables)
 
 
 def findings(rows):
-    failures = []
+    failures = _delivery_checks(rows)
+    rows = normalized(rows)
     index = {row["name"]: row for row in rows}
 
     def check(name, condition, reason):
@@ -487,6 +704,9 @@ def findings(rows):
     for row in rows:
         name = row["name"]
         check(name, not row["other_frames"], "frames sent to another connection")
+        check(name, not any(f.get("body", {}).get("time_regressed") for f in row["frames"]),
+              "inconsistent task chronology")
+        check(name, not any(e.get("time_regressed") for e in row["history"]), "event time regressed")
         check(name, "HIDDEN_EMPTY" not in messages(name), "hidden event in prompt")
         for event in row["history"]:
             for actor, known in row["views"].items():
@@ -528,14 +748,49 @@ def compare(left, right, engine="rust"):
     manifest = left["manifest"]
     validate(left, manifest, "python")
     validate(right, manifest, engine)
-    if left["sandbox"] == right["sandbox"] or left["rows"] == right["rows"]:
+    if _uuid(left["sandbox"]) == _uuid(right["sandbox"]) or left["rows"] == right["rows"]:
         raise ValueError("identical raw capture including random IDs")
+    return _differences(left, right, len(left["rows"]))
+
+
+def _differences(left, right, count):
+    a = normalized(left["rows"][:count], left["sandbox"])
+    b = normalized(right["rows"][:count], right["sandbox"])
     differences = []
-    for a, b in zip(normalized(left["rows"]), normalized(right["rows"]), strict=True):
-        for key in sorted(a.keys() | b.keys()):
-            if key not in a or key not in b or canonical(a[key]) != canonical(b[key]):
-                differences.append(f"{a['name']}.{key}")
+    for x, y in zip(a, b, strict=True):
+        for key in sorted(x.keys() | y.keys()):
+            if key not in x or key not in y or canonical(x[key]) != canonical(y[key]):
+                differences.append(f"{x['name']}.{key}")
     return differences
+
+
+def journal(path, manifest):
+    with path.open(encoding="utf-8") as file:
+        header = json.loads(file.readline())
+        rows = [json.loads(line) for line in file]
+    if header["checkout"] != manifest["revisions"]["rust"]:
+        raise ValueError("journal checkout mismatch")
+    trace = dict(header, rows=rows)
+    validate(trace, manifest, "rust", prefix=True)
+    return trace
+
+
+def prefix_report(reference, paths):
+    """Diagnostics only. Missing rows must never satisfy the full gate."""
+    traces = [journal(path, reference["manifest"]) for path in paths]
+    comparisons = []
+    for path, trace in zip(paths, traces, strict=True):
+        count = len(trace["rows"])
+        if _uuid(reference["sandbox"]) == _uuid(trace["sandbox"]):
+            raise ValueError("identical sandbox")
+        comparisons.append(dict(journal=path.name, steps=count, delivery=_delivery_checks(trace["rows"]),
+                                differences=_differences(reference, trace, count)))
+    report = dict(basic_gate="BLOCKED: diagnostic only", total=len(reference["rows"]),
+                  comparisons=comparisons)
+    if len(traces) == 2:
+        count = min(len(t["rows"]) for t in traces)
+        report["rust_repeat"] = dict(steps=count, differences=_differences(*traces, count))
+    return report
 
 
 def load(path):
@@ -574,6 +829,9 @@ def main():
         command.add_argument("directory", type=Path)
         if name in ("compare", "repeat"):
             command.add_argument("other", type=Path)
+    prefix = commands.add_parser("prefix")
+    prefix.add_argument("directory", type=Path)
+    prefix.add_argument("journals", type=Path, nargs="+")
     args = parser.parse_args()
     directory = args.directory.resolve()
     if args.command == "capture":
@@ -586,6 +844,11 @@ def main():
         return 0
     trace = load(directory / "python.json")
     validate(trace, load(directory / "plan.json"), "python")
+    if args.command == "prefix":
+        if len(args.journals) > 2:
+            raise ValueError("expected one or two Rust journals")
+        print(canonical(prefix_report(trace, args.journals)))
+        return 2
     if args.command == "rust-stdio":
         other = rust_capture(trace["manifest"], sys.stdin, sys.stdout)
         dump(directory / "rust.json", other)

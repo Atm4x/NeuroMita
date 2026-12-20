@@ -110,3 +110,97 @@ def test_no_aliasing_time_or_task_ids():
     assert samples(a, b) == samples(b, c)
     assert samples(a, b) != samples(c, c)
     assert samples(a, b)[0]["frames"][0]["created_at"] != samples(a, b)[0]["frames"][1]["created_at"]
+
+
+def test_uuid_formats_local_clocks_and_plain_parts_are_equivalent(runs):
+    first, second = runs
+    trace = deepcopy(second)
+    target = row(trace, "a")["frames"][0]["body"]
+    for field in ("session_id", "branch_id", "actor_id"):
+        target[field] = str(uuid.UUID(target[field]))
+    task = row(trace, "world")["frames"]
+    for f in task:
+        f["uid"] = uuid.UUID(f["uid"]).hex
+        f["body"].update(created_at=0, updated_at=0)
+        f["body"]["revision"] += 8
+    for part in ("before", "messages"):
+        message = row(trace, "world")["calls"][0][part][-1]
+        message["content"] = message["content"][0]["text"]
+        message["time"] = "2030-01-02T03:04:05+00:00"
+    result = task[-1]["body"]["result"]
+    result["segments"] = [{"text": result["response"]}]
+    assert parity.compare(first, trace, "python") == []
+
+
+@pytest.mark.parametrize("name,field,mutate", [
+    ("old-write", "frames", lambda r: r["frames"][0].update(ok=True)),
+    ("old-poll", "frames", lambda r: r["frames"][0].update(error="unknown action")),
+    ("handoff-repeat", "owner", lambda r: r.update(owner="old")),
+    ("handoff-repeat", "frames", lambda r: r["frames"][0]["body"]["data"].update(client_id="old")),
+    ("world", "frames", lambda r: r["frames"][-1]["body"]["result"].update(effects=["damage"])),
+    ("world", "frames", lambda r: r["frames"][-1]["body"]["result"].update(
+        segments=[{"text": "synthetic reply", "effects": ["damage"]}])),
+    ("world", "calls", lambda r: r["calls"][0]["before"][0].update(content="no lore")),
+    ("world", "calls", lambda r: r["calls"][0]["messages"].reverse()),
+    ("world", "calls", lambda r: r["calls"].append(deepcopy(r["calls"][0]))),
+    ("world", "frames", lambda r: r["frames"].insert(1, deepcopy(r["frames"][0]))),
+    ("world", "frames", lambda r: r["frames"][-1]["body"].update(uid=uuid.uuid4().hex)),
+    ("world", "other_frames", lambda r: r["other_frames"].update(watch=[r["frames"][-1]])),
+    ("personal-b", "calls", lambda r: r["calls"][0]["messages"][0].update(content="private-personal-a")),
+    ("personal-b", "frames", lambda r: r["frames"][0]["body"]["data"]["hardcore_actor_memory"].update(epoch=9)),
+    ("late", "frames", lambda r: r["frames"][0]["body"].update(result={"response": "leak"})),
+    ("death", "frames", lambda r: r["frames"][0]["body"].update(reset_event_id=uuid.uuid4().hex)),
+    ("a", "frames", lambda r: r["frames"][0]["body"].update(actor_id=parity.ident("b"))),
+    ("a", "branch", lambda r: r.update(branch=uuid.uuid4().hex)),
+    ("budget", "history", lambda r: r["history"][0]["payload"].update(time=42)),
+    ("budget", "history", lambda r: r["history"][0].update(sequence=987)),
+    ("budget", "views", lambda r: r["views"]["Kind"].reverse()),
+])
+def test_semantic_differences_survive(runs, name, field, mutate):
+    first, second = runs
+    trace = deepcopy(second)
+    mutate(row(trace, name))
+    assert f"{name}.{field}" in parity.compare(first, trace, "python")
+
+
+def test_aliases_and_clock_regressions_are_not_renumbered_away(runs):
+    first, second = runs
+    trace = deepcopy(second)
+    frames = row(trace, "world")["frames"]
+    for frame in frames:
+        frame["uid"] = frame["body"]["uid"] = row(trace, "repeat")["frames"][0]["uid"]
+        frame["body"]["revision"] += 2
+    assert "world.frames" in parity.compare(first, trace, "python")
+    assert any("world: inconsistent task" in issue for issue in parity.findings(trace["rows"]))
+    trace = deepcopy(second)
+    row(trace, "world")["frames"][-1]["body"]["updated_at"] -= 1
+    assert "world.frames" in parity.compare(first, trace, "python")
+    assert "world: inconsistent task chronology" in parity.findings(trace["rows"])
+
+
+def test_new_occurrence_does_not_shift_independent_ids(runs):
+    first, second = runs
+    trace = deepcopy(second)
+    extra = deepcopy(row(trace, "flush")["history"][0])
+    extra["id"] = uuid.uuid4().hex
+    row(trace, "flush")["history"].append(extra)
+    assert parity.compare(first, trace, "python") == ["flush.history"]
+
+
+def test_partial_evidence_cannot_pass_full_gate(runs, tmp_path):
+    reference, other = runs
+    header = dict(engine="rust", sandbox=other["sandbox"], manifest=other["manifest"],
+                  checkout=other["manifest"]["revisions"]["rust"])
+    partial = dict(header, rows=other["rows"][:46])
+    with pytest.raises(ValueError):
+        parity.compare(reference, partial)
+    path = tmp_path / "sample.jsonl"
+    path.write_text("\n".join(map(parity.canonical, [header, *partial["rows"]])), encoding="utf-8")
+    report = parity.prefix_report(reference, [path])
+    assert report["basic_gate"].startswith("BLOCKED")
+    assert report["comparisons"][0]["steps"] == 46
+    assert not report["comparisons"][0]["differences"]
+    header["checkout"] = {}
+    path.write_text("\n".join(map(parity.canonical, [header, *partial["rows"]])), encoding="utf-8")
+    with pytest.raises(ValueError, match="checkout"):
+        parity.prefix_report(reference, [path])
