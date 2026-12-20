@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Protocol
 
 from core.events import EventBus
+from game_connections.game_requests import GameRequest
 
 
 @dataclass
@@ -13,6 +14,12 @@ class RequestContext:
     writer: Any
     event_bus: EventBus
     client_role: str = ""
+    game_request: GameRequest | None = None
+
+    def track_task(self, uid: str) -> None:
+        self.server.client_tasks[self.client_id].add(uid)
+        if self.game_request is not None:
+            self.game_request.uid = uid
 
 
 class IActionHandler(Protocol):

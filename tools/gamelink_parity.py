@@ -52,6 +52,7 @@ def corpus():
     transition = dict(operation_id=ident("new"), kind="hardcore_new", expected_branch_id="$sandbox",
                       snapshot=snapshot("save", "a"), initial_world=snapshot("initial-world", "b"))
     add("first", "old", action="hello", client_role="game")
+    turn("before-handoff", client="old", req_id=ident("handoff"))
     add("observer", "watch", action="hello", client_role="observer")
     add("second", action="hello", client_role="game")
     timeline("bad-version", "catalog", protocol_version=99)
@@ -59,7 +60,9 @@ def corpus():
     timeline("old-write", "prepare", "old", **transition)
     turn("old-turn", client="old", context={"runtime_events": ["STALE_OWNER_FACT"]})
     turn("observer-turn", client="watch", context={"runtime_events": ["OBSERVER_FACT"]})
+    add("old-poll", "old", action="get_task_status", task_uid="$handoff_uid")
     add("close-old", "old", control="disconnect")
+    turn("handoff-repeat", req_id=ident("handoff"), data={"message": "before-handoff"})
     turn("invalid-cart", character="Cart_portal")
     catalog = {"version": 1, "cartridges": [{"id": "probe", "title": "Synthetic", "record": "Record",
                                            "prompt": "Synthetic cartridge."}]}
@@ -148,7 +151,8 @@ def corpus():
     return steps
 
 
-BINDINGS = {"commit": {"session": "body.target_session_id", "branch": "body.target_branch_id"},
+BINDINGS = {"before-handoff": {"handoff_uid": "uid"},
+            "commit": {"session": "body.target_session_id", "branch": "body.target_branch_id"},
             "personal-a": {"old_uid": "uid"},
             **{name: {name: "body.epoch"} for name in ("a", "b", "revived")}}
 
@@ -450,7 +454,12 @@ def findings(rows):
         check(name, f.get("ok") is False or f.get("status") == "ABORTED" or f.get("type") == "error",
               "missing rejection")
         check(name, not row["calls"] and not row["history"], "dispatch or write")
-    check("same", not index["same"]["calls"] and not index["same"]["history"], "duplicate dispatch or write")
+    check("old-poll", frame("old-poll").get("type") == "error", "former owner read task")
+    for name, original in (("same", "repeat"), ("handoff-repeat", "before-handoff")):
+        check(name, not index[name]["calls"] and not index[name]["history"], "duplicate dispatch or write")
+        terminal = index[original]["frames"][-1]
+        check(name, frame(name).get("uid") == terminal.get("uid") and frame(name).get("status") == "SUCCESS"
+              and body(name).get("result") == terminal["body"]["result"], "lost original result")
     for name in ("repeat", "combat-unity", "flush", "both", "trusted", "object", "nested", "world", "clear",
                  "budget", "limit", "long", "duplicates", "combat-Kind", "combat-Crazy",
                  "personal-a", "personal-b", "fresh"):

@@ -349,7 +349,6 @@ async def _dispatch_task(
         task = await asyncio.to_thread(admit)
 
     if task:
-        server.client_tasks[ctx.client_id].add(task.uid)
         chat_event = {
             "user_input": user_input,
             "system_input": system_input,
@@ -420,6 +419,7 @@ async def _dispatch_task(
                 )
         sent = await server.send_task_update(ctx.client_id, task)
         if sent or (hardcore_scope is None and overlay_turn is None):
+            ctx.track_task(task.uid)
             event_bus.emit(Events.Chat.SEND_MESSAGE, chat_event)
     else:
         await server._send_aborted_update(
@@ -747,7 +747,8 @@ class CreateTaskAction:
             last_idle_uid = server.last_idle_tasks.get(character_id)
             if last_idle_uid:
                 last_task = use(TaskService).get_task(last_idle_uid)
-                if last_task and last_task.status == TaskStatus.PENDING:
+                if (last_task and last_task.status == TaskStatus.PENDING
+                        and server.game_requests.routed(last_task).data.get("client_id") == ctx.client_id):
                     await server.send_task_update(ctx.client_id, last_task)
                     return
 
@@ -771,7 +772,7 @@ class CreateTaskAction:
                 "policy": policy_dict,
             })
             if task:
-                server.client_tasks[ctx.client_id].add(task.uid)
+                ctx.track_task(task.uid)
                 server.last_idle_tasks[character_id] = task.uid
                 await server.send_task_update(ctx.client_id, task)
                 event_bus.emit(Events.Chat.SEND_MESSAGE, {

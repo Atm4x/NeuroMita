@@ -30,6 +30,12 @@ class GetTaskStatusAction:
             await ctx.server.send_error(ctx.writer, "Task is unavailable")
             return
 
+        if task.data.get("client_id"):
+            task = ctx.server.game_requests.routed(task)
+            if task.data["client_id"] != ctx.client_id:
+                await ctx.server.send_error(ctx.writer, "Task is unavailable")
+                return
+
         try:
             scope = require_task_actor_memory(task, client_id=getattr(ctx, "client_id", ""), wait=False)
             if scope is not None:

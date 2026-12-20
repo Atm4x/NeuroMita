@@ -40,12 +40,10 @@ def test_real_python_repeat_is_not_rust(runs):
 
 def test_game_link_and_hardcore_observations(runs):
     trace = runs[0]
-    issues = parity.findings(trace["rows"])
-    # These are independently reported contract defects, never required successes.
-    assert not [s for s in issues if s.split(":")[0] not in {"old-turn", "observer-turn", "same", "conflict"}]
-    for name in ("old-turn", "observer-turn", "same", "conflict"):
-        if row(trace, name)["calls"]:
-            assert any(msg.startswith(name + ":") for msg in issues)
+    assert parity.findings(trace["rows"]) == []
+    for name in ("old-turn", "observer-turn", "same", "conflict", "handoff-repeat"):
+        assert not row(trace, name)["calls"]
+        assert not row(trace, name)["history"]
     assert row(trace, "empty")["frames"][0]["status"] == "ABORTED"
     assert row(trace, "combat-Kind")["views"]["Kind"]
     assert row(trace, "combat-Crazy")["views"]["Crazy"]

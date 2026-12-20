@@ -19,6 +19,7 @@ from managers.task_manager import TaskStatus
 import uuid
 
 from game_connections.desktop_session import DesktopSession, UNITY_LINE_LIMIT
+from game_connections.game_requests import GameRequests
 from game_connections.handlers import build_action_registry
 from game_connections.handlers.registry import RequestContext
 
@@ -69,6 +70,7 @@ class ChatServerNew:
         self._stop_requested = threading.Event()
 
         self.client_tasks: Dict[str, Set[str]] = {}
+        self.game_requests = GameRequests()
         self.last_idle_tasks: Dict[str, str] = {}
         # Роль подключения: кто вправе принимать голос игрока. Объявляется
         # рукопожатием (action=hello) или полем client_role в первом запросе.
@@ -372,6 +374,13 @@ class ChatServerNew:
             return
         ctx = RequestContext(server=self, client_id=client_id, writer=writer, event_bus=self.event_bus, client_role=role)
         try:
+            if role != self.DESKTOP_ROLE:
+                if action == "create_task":
+                    await self.game_requests.dispatch(request, ctx, handler)
+                    return
+                if action in ("get_task_status", "action_receipt", "speech_state") and not self.owns_player_input(client_id):
+                    await self.send_error(writer, "Only the current game input owner can access game tasks")
+                    return
             await handler.handle(request, ctx)
             if action == "timeline" and self.desktop_sessions:
                 self._recheck_desktop_watch()
@@ -428,6 +437,13 @@ class ChatServerNew:
         await self.send_json(writer, message)
 
     async def send_task_update(self, client_id: str, task):
+        if task.data.get("client_role") != self.DESKTOP_ROLE and task.data.get("client_id"):
+            original = task.data["client_id"]
+            task = self.game_requests.routed(task)
+            if client_id == original:
+                client_id = task.data["client_id"]
+            if not self.owns_player_input(client_id):
+                return False
         writer = self._writer_for(client_id)
         if writer is None:
             return False
