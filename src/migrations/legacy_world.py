@@ -142,6 +142,41 @@ def _offline_world(backup):
         yield db, tables
 
 
+def _legacy_graph(db, tables, owners):
+    """Report source-only graph rows. A message reference is not a versioned memory ID."""
+    names = {"graph_entities", "graph_relations", "graph_entity_aliases",
+             "graph_entity_embeddings", "graph_processed_messages"}
+    found = {name for name in tables if name.lower().startswith("graph_")}
+    if not found:
+        return {}
+    require({"graph_entities", "graph_relations"} <= found <= names, "unknown_graph_schema")
+    for table, required in (
+        ("graph_entities", {"id", "character_id", "name"}),
+        ("graph_relations", {"id", "character_id", "subject_id", "predicate", "object_id", "source_message_id"}),
+    ):
+        columns = {row[1]: row for row in db.execute(f"PRAGMA table_xinfo({table})")}
+        require(required <= columns.keys() and columns["id"][2].upper() == "INTEGER"
+                and columns["id"][5] == 1 and sum(row[5] != 0 for row in columns.values()) == 1,
+                "unknown_graph_schema")
+    counts = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in sorted(found)}
+    for table in ("graph_entities", "graph_processed_messages"):
+        if table in found:
+            require(all(row[0] in owners for row in db.execute(
+                f"SELECT DISTINCT character_id COLLATE BINARY FROM {table}")), "unknown_graph_owner")
+    invalid, unsourced = db.execute("""
+        SELECT count(*) FILTER (WHERE s.id IS NULL OR o.id IS NULL
+                    OR r.character_id COLLATE BINARY IS NOT s.character_id
+                    OR r.character_id COLLATE BINARY IS NOT o.character_id),
+               count(*) FILTER (WHERE r.source_message_id IS NULL)
+        FROM graph_relations r LEFT JOIN graph_entities s ON s.id=r.subject_id
+                               LEFT JOIN graph_entities o ON o.id=r.object_id
+    """).fetchone()
+    require(not invalid, "invalid_graph_owner")
+    counts["graph_without_message"] = unsourced
+    counts["graph_with_message_reference"] = counts["graph_relations"] - unsourced
+    return counts
+
+
 def read_history(backup: Path, owners: set[str], utc_offset_minutes: int, read_image) -> HistoryPlan:
     """Read an offline SQLite snapshot. The caller owns isolation and attachment resolution."""
     require(type(utc_offset_minutes) is int and -720 <= utc_offset_minutes <= 840, "invalid_offset")
@@ -149,6 +184,7 @@ def read_history(backup: Path, owners: set[str], utc_offset_minutes: int, read_i
     facts, assets, views, turns = {}, {}, defaultdict(list), defaultdict(dict)
     counts = dict(rows=0, deleted=0, archived=0)
     with _offline_world(backup) as (db, tables):
+        counts.update(_legacy_graph(db, tables, owners))
         for table in ("memories", "variables", "embeddings", "sentence_embeddings"):
             counts[table] = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] if table in tables else 0
         columns = {r[1] for r in db.execute("PRAGMA table_info(history)")}
@@ -374,7 +410,8 @@ def read_knowledge(backup: Path, owners: set[str], fixture: dict) -> KnowledgePl
     seen, unique = set(), set()
     issues, totals, accepted = Counter(), {}, {}
     states = Counter()
-    with _offline_world(backup) as (db, _):
+    with _offline_world(backup) as (db, tables):
+        source_only = _legacy_graph(db, tables, owners)
         db.row_factory = sqlite3.Row
         for table, order in (("memories", "id"), ("variables", "character_id,key")):
             columns = {r[1] for r in db.execute(f"PRAGMA table_xinfo({table})")}
@@ -424,4 +461,6 @@ def read_knowledge(backup: Path, owners: set[str], fixture: dict) -> KnowledgePl
             issues["bundle_limit"] += 1
         archives[owner] = bundle
     report = dict(rows=totals, mapped=accepted, states=dict(states), blockers=dict(issues))
+    if source_only:
+        report["source_only"] = source_only
     return KnowledgePlan({} if issues else archives, report)
