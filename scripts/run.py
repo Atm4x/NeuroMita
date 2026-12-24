@@ -813,7 +813,84 @@ def ensure_core_ready() -> bool:
         return False
 
 
+# Filled only by a reviewed test package. Never take executable pins from the profile.
+_TEST_PAIR_SHA256: tuple[str, str] | None = None
+
+
+def _transition_path(parent: Path, name: str, *, directory: bool = False) -> Path:
+    import stat
+
+    path = parent / name
+    info = path.lstat()
+    if (path.is_symlink() or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
+        raise ValueError("invalid transition path")
+    return path
+
+
+def _confirmed_test_command() -> tuple[str, list[str]] | None:
+    if _TEST_PAIR_SHA256 is None:
+        return None
+    try:
+        folder = _transition_path(ROOT, "TestTransition", directory=True)
+    except FileNotFoundError:
+        return None
+    import sqlite3
+    from contextlib import closing
+
+    journal = _transition_path(folder, "selection.sqlite3")
+    with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        (binding, operation, phase), = db.execute("SELECT binding, operation, phase FROM selection WHERE slot=1")
+    if phase in ("original", "rolled_back"):
+        return None
+    if phase != "confirmed" or not re.fullmatch("[a-f0-9]{32}", operation):
+        raise ValueError("unresolved trial")
+    settings = _transition_path(ROOT, "Settings", directory=True)
+    marker = json.loads(_transition_path(settings, "distribution.json").read_bytes())
+    profile = json.loads(_transition_path(settings, "settings.json").read_bytes())
+    if (marker.get("schema") != 1 or marker.get("source_repo") != "Atm4x/NeuroMita"
+            or marker.get("contour") != "test" or profile.get("UPDATE_CONTOUR") != "test"):
+        raise ValueError("not a test installation")
+    record = json.loads(binding)
+    identity = record["identity"]
+    if (record["schema"] != 1 or record["scope"] != "hardcore" or identity["world"]["mode"] != "hardcore"
+            or (identity["engine_sha256"], identity["unity_sha256"]) != _TEST_PAIR_SHA256):
+        raise ValueError("wrong launch pair")
+    data = _transition_path(folder, "UserData", directory=True)
+    saves = _transition_path(folder, "UnitySaves", directory=True)
+    for root in (data, saves):
+        if _transition_path(root, "migration-id").read_text(encoding="ascii") != operation:
+            raise ValueError("wrong progress root")
+    _transition_path(data, "timeline.sqlite3")
+    _transition_path(saves, "user_profile.json")
+    engine = _transition_path(_transition_path(folder, "Rust", directory=True), "neuromita.exe")
+    game = _transition_path(_transition_path(folder, "Unity", directory=True), "NeuroMita.exe")
+    for path, digest in zip((engine, game), _TEST_PAIR_SHA256):
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError("changed test binary")
+    return operation, [str(engine), "--data-dir", str(data), "--unity-dir", str(game.parent)]
+
+
+def _launch_selected_test_pair() -> None:
+    try:
+        command = _confirmed_test_command()
+        if command is None:
+            return
+        operation, command = command
+        env = _base_env()
+        env["NEUROMITA_TEST_OPERATION"] = operation
+        env["NEUROMITA_TEST_SAVE_ROOT"] = str(ROOT / "TestTransition" / "UnitySaves")
+        code = subprocess.run(command, cwd=Path(command[0]).parent, env=env).returncode
+    except Exception:
+        log("Не удалось проверить переход. Откройте восстановление тестовой установки.")
+        raise SystemExit(1) from None
+    raise SystemExit(_normalize_child_exit_code(code))
+
+
 def main() -> None:
+    _launch_selected_test_pair()
     if not PYZ.exists():
         log(f"Не найден {PYZ.name} рядом с run.py — битый или неполный билд.")
         raise SystemExit(1)
