@@ -7,6 +7,7 @@ excluded and are managed by AI Hub in ``Lib/environment``.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack, closing
 import hashlib
 import importlib.metadata
 import json
@@ -847,6 +848,11 @@ def _package_digest(folder: Path) -> str:
 
 
 def _confirmed_test_command() -> tuple[str, list[str]] | None:
+    with ExitStack() as lifetime:
+        return _select_test_command(lifetime)
+
+
+def _select_test_command(lifetime: ExitStack) -> tuple[str, list[str]] | None:
     if _TEST_PACKAGE_SHA256 is None:
         return None
     try:
@@ -854,12 +860,23 @@ def _confirmed_test_command() -> tuple[str, list[str]] | None:
     except FileNotFoundError:
         return None
     import sqlite3
-    from contextlib import closing
 
     journal = _transition_path(folder, "selection.sqlite3")
-    with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        (binding, operation, phase), = db.execute("SELECT binding, operation, phase FROM selection WHERE slot=1")
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            _transition_path(folder, journal.name + suffix)
+        except FileNotFoundError:
+            pass
+    db = lifetime.enter_context(closing(sqlite3.connect(journal.as_uri() + "?mode=rw", uri=True, timeout=0)))
+    db.execute("PRAGMA trusted_schema=OFF")
+    # Reserve the writer until the selected child exits. Closing also releases it on bootstrap failure.
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY:
+            raise BlockingIOError("test installation is busy") from exc
+        raise
+    (binding, operation, phase), = db.execute("SELECT binding, operation, phase FROM selection WHERE slot=1")
     if phase in ("original", "rolled_back"):
         return None
     if phase != "confirmed" or not re.fullmatch("[a-f0-9]{32}", operation):
@@ -893,9 +910,9 @@ def _confirmed_test_command() -> tuple[str, list[str]] | None:
     return operation, [str(engine), "--data-dir", str(data), "--unity-dir", str(game.parent)]
 
 
-def _launch_selected_test_pair() -> None:
+def _launch_selected_test_pair(lifetime: ExitStack) -> None:
     try:
-        selection = _confirmed_test_command()
+        selection = _select_test_command(lifetime)
         if selection is None:
             return
         operation, command = selection
@@ -903,6 +920,9 @@ def _launch_selected_test_pair() -> None:
         env["NEUROMITA_TEST_OPERATION"] = operation
         env["NEUROMITA_TEST_SAVE_ROOT"] = str(ROOT / "TestTransition" / "UnitySaves")
         code = subprocess.run(command, cwd=Path(command[0]).parent, env=env).returncode
+    except BlockingIOError:
+        log("Тестовая установка уже используется. Закройте её или дождитесь завершения перехода.")
+        raise SystemExit(1) from None
     except Exception:
         log("Не удалось проверить переход. Откройте восстановление тестовой установки.")
         raise SystemExit(1) from None
@@ -910,7 +930,12 @@ def _launch_selected_test_pair() -> None:
 
 
 def main() -> None:
-    _launch_selected_test_pair()
+    with ExitStack() as lifetime:
+        _launch_selected_test_pair(lifetime)
+        _launch_python()
+
+
+def _launch_python() -> None:
     if not PYZ.exists():
         log(f"Не найден {PYZ.name} рядом с run.py — битый или неполный билд.")
         raise SystemExit(1)

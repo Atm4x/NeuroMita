@@ -5,6 +5,7 @@ import importlib.util
 import json
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -100,3 +101,73 @@ def test_no_package_or_wrong_contour(staged):
         launcher._confirmed_test_command()
     launcher._TEST_PACKAGE_SHA256 = None
     assert launcher._confirmed_test_command() is None
+
+
+@pytest.mark.parametrize("phase", ["confirmed", "rolled_back"])
+def test_launch_excludes_concurrent_selection_and_rollback(staged, monkeypatch, phase):
+    launcher, root = staged
+    db = sqlite3.connect(root / "selection.sqlite3", timeout=0)
+    try:
+        db.execute("UPDATE selection SET phase=?", (phase,))
+        db.commit()
+        calls = []
+
+        def check_locked(*args, **kwargs):
+            calls.append(phase)
+            with pytest.raises(BlockingIOError, match="busy"):
+                launcher._confirmed_test_command()
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                db.execute("BEGIN IMMEDIATE")
+            return subprocess.CompletedProcess(args, 0)
+
+        monkeypatch.setattr(launcher.subprocess, "run", check_locked)
+        monkeypatch.setattr(launcher, "_launch_python", check_locked)
+        if phase == "confirmed":
+            with pytest.raises(SystemExit) as result:
+                launcher.main()
+            assert result.value.code == 0
+        else:
+            launcher.main()
+        assert calls == [phase]
+        db.execute("BEGIN IMMEDIATE")
+        db.rollback()
+    finally:
+        db.close()
+
+
+def test_interrupted_bootstrap_releases_selection(staged):
+    launcher, root = staged
+    child = """
+import importlib.util, os, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('bootstrap', sys.argv[1])
+app = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(app)
+app.ROOT = Path(sys.argv[2])
+app._TEST_PACKAGE_SHA256 = sys.argv[3]
+def wait_for_parent(*args, **kwargs):
+    print('reserved', flush=True)
+    sys.stdin.readline()
+    os._exit(73)
+app.subprocess.run = wait_for_parent
+app.main()
+"""
+    with subprocess.Popen([sys.executable, "-B", "-c", child, launcher.__file__, str(root.parent),
+                           launcher._TEST_PACKAGE_SHA256], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True) as process:
+        try:
+            assert process.stdout.readline().strip() == "reserved"
+            with pytest.raises(BlockingIOError, match="busy"):
+                launcher._confirmed_test_command()
+            db = sqlite3.connect(root / "selection.sqlite3", timeout=0)
+            try:
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    db.execute("UPDATE selection SET phase='rolled_back'")
+            finally:
+                db.close()
+            process.communicate("exit", timeout=10)
+            assert process.returncode == 73
+        finally:
+            if process.poll() is None:
+                process.kill()
+    assert launcher._confirmed_test_command()[0] == "a" * 32
