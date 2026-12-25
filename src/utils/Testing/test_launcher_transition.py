@@ -184,3 +184,76 @@ def test_explicit_trial_never_falls_through_to_python(staged, monkeypatch, opera
         with pytest.raises(SystemExit) as result:
             launcher.main()
         assert result.value.code in (1, 2)
+
+
+@pytest.mark.parametrize("receipt,decision,expected", [
+    ("interrupted", "retry", "trial"), ("interrupted", "rollback", "rolled_back"),
+    ("loaded", "confirm", "confirmed"), ("loaded", "rollback", "rolled_back"),
+    ("loaded", "cancel", "trial"), ("mismatch", "rollback", "rolled_back"),
+    ("mismatch", "confirm", "trial"), ("interrupted", "confirm", "trial"),
+])
+def test_pending_on_next_launch(staged, monkeypatch, receipt, decision, expected):
+    launcher, root = staged
+    saves = root / "UnitySaves"
+    db = sqlite3.connect(root / "selection.sqlite3", timeout=0)
+    try:
+        binding = json.loads(db.execute("SELECT binding FROM selection").fetchone()[0])
+        world = dict(mode="hardcore", actor="kind", scene="CrazyHouse", sha256="d" * 64,
+                     branch_id="branch", session_id="session", snapshot_id="snapshot")
+        binding["identity"]["world"] = world
+        db.execute("UPDATE selection SET binding=?, phase='trial'", (json.dumps(binding),))
+        db.commit()
+        (saves / "trial-actor.txt").write_text("kind")
+        if receipt != "interrupted":
+            token = ("a" if receipt == "loaded" else "b") * 32
+            (saves / "loaded-world.json").write_text(json.dumps(dict(world, operation=token)))
+        before = {p: p.read_bytes() for p in saves.iterdir()}
+        launches = []
+
+        def decide(status):
+            assert status == receipt
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                db.execute("BEGIN IMMEDIATE")
+            return decision
+
+        def launched(engine):
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                db.execute("BEGIN IMMEDIATE")
+            launches.append(engine)
+            return subprocess.CompletedProcess([], 0)
+
+        monkeypatch.setattr(launcher, "_ask_trial_action", decide)
+        monkeypatch.setattr(launcher, "_launch_python", lambda: launched("python"))
+        monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: launched("rust"))
+        if expected == "rolled_back":
+            launcher.main()
+            assert launches == ["python"]
+        else:
+            with pytest.raises(SystemExit) as result:
+                launcher.main()
+            invalid = decision == "confirm" and receipt != "loaded"
+            assert result.value.code == int(invalid)
+            assert launches == ([] if invalid or decision == "cancel" else ["rust"])
+        assert db.execute("SELECT phase FROM selection").fetchone()[0] == expected
+        assert {p: p.read_bytes() for p in saves.iterdir()} == before
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("status,button,action", [
+    ("interrupted", 6, "retry"), ("loaded", 6, "confirm"), ("loaded", 7, "rollback"),
+    ("loaded", 2, "cancel"), ("mismatch", 6, "rollback"), ("mismatch", 7, "cancel"),
+    ("interrupted", 0, "cancel"),
+])
+def test_native_recovery_choices(staged, monkeypatch, status, button, action):
+    import ctypes
+    from types import SimpleNamespace
+
+    def choose(owner, message, title, flags):
+        assert owner is None and "NeuroMita" in title
+        assert "\n" in message and "Python" in message
+        assert flags & 0x300 == (0x100 if status == "mismatch" else 0x200)
+        return button
+
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(user32=SimpleNamespace(MessageBoxW=choose)), raising=False)
+    assert staged[0]._ask_trial_action(status) == action

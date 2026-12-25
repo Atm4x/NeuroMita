@@ -852,7 +852,64 @@ def _confirmed_test_command() -> tuple[str, list[str]] | None:
         return _select_test_command(lifetime)
 
 
-def _select_test_command(lifetime: ExitStack, trial: str | None = None) -> tuple[str, list[str]] | None:
+def _trial_status(saves: Path, world: dict, operation: str) -> str:
+    fields = {"branch_id", "session_id", "snapshot_id", "sha256", "actor", "scene", "mode"}
+    if set(world) != fields or not all(isinstance(v, str) and v for v in world.values()):
+        raise ValueError("incomplete trial identity")
+    actor = _transition_path(saves, "trial-actor.txt").read_text(encoding="utf-8")
+    if actor != world["actor"]:
+        raise ValueError("wrong trial actor")
+    try:
+        answer = _transition_path(saves, "loaded-world.json")
+    except FileNotFoundError:
+        return "interrupted"
+    try:
+        if answer.stat().st_size <= 16384 and json.loads(answer.read_bytes()) == dict(world, operation=operation):
+            return "loaded"
+    except (ValueError, RecursionError):
+        pass
+    return "mismatch"
+
+
+def _ask_trial_action(status: str) -> str:
+    from ctypes import windll
+
+    if status == "mismatch":
+        message = ("Не удалось подтвердить, что игра открыла нужное сохранение.\n\n"
+                   "Вернуться к Python? Обе копии останутся на диске.")
+        result = windll.user32.MessageBoxW(None, message, "NeuroMita · Восстановление", 0x134)
+        return "rollback" if result == 6 else "cancel"
+    loaded = status == "loaded"
+    question = ("Игра открыла перенесённое сохранение. Продолжить в Rust?" if loaded else
+                "Пробный вход в мир не завершён. Повторить попытку?")
+    message = (question + "\n\n" + ("Да — запускать Rust по умолчанию." if loaded else
+               "Да — снова открыть тестовую версию.") +
+               "\nНет — вернуться к Python. Обе копии сохранятся.\nОтмена — решить позже.")
+    result = windll.user32.MessageBoxW(None, message, "NeuroMita · Тестовый переход", 0x223)
+    return {6: "confirm" if loaded else "retry", 7: "rollback"}.get(result, "cancel")
+
+
+def _resolve_trial(db, saves: Path, world: dict, operation: str) -> str:
+    status = _trial_status(saves, world, operation)
+    action = _ask_trial_action(status)
+    if action == "cancel":
+        raise SystemExit(0)
+    if status != _trial_status(saves, world, operation):
+        raise ValueError("trial changed during decision")
+    if action == "retry" and status == "interrupted":
+        return action
+    if action != "rollback" and not (action == "confirm" and status == "loaded"):
+        raise ValueError("invalid trial decision")
+    phase = "confirmed" if action == "confirm" else "rolled_back"
+    changed = db.execute("UPDATE selection SET phase=? WHERE slot=1 AND operation=? AND phase='trial'",
+                         (phase, operation))
+    if changed.rowcount != 1:
+        raise ValueError("stale trial")
+    db.commit()
+    return action
+
+
+def _select_test_command(lifetime: ExitStack, trial: str | None = None, *, interactive: bool = False) -> tuple[str, list[str]] | None:
     if _TEST_PACKAGE_SHA256 is None:
         return None
     try:
@@ -882,7 +939,7 @@ def _select_test_command(lifetime: ExitStack, trial: str | None = None) -> tuple
             raise ValueError("wrong trial")
     elif phase in ("original", "rolled_back"):
         return None
-    elif phase != "confirmed":
+    elif phase != "confirmed" and not (interactive and phase == "trial"):
         raise ValueError("unresolved trial")
     if not re.fullmatch("[a-f0-9]{32}", operation):
         raise ValueError("unresolved trial")
@@ -911,25 +968,30 @@ def _select_test_command(lifetime: ExitStack, trial: str | None = None) -> tuple
     engine = _transition_path(_transition_path(folder, "Rust", directory=True), "neuromita.exe")
     game = _transition_path(_transition_path(folder, "Unity", directory=True), "NeuroMita.exe")
     # A previous bootstrap can exit while Rune or Unity still owns the profile.
-    if os.name == "nt":
-        for image in (engine, game):
-            try:
-                with image.open("r+b", buffering=0):
-                    pass
-            except PermissionError as exc:
-                raise BlockingIOError("test package in use or read-only") from exc
-    if _package_digest(folder) != _TEST_PACKAGE_SHA256:
-        raise ValueError("changed test package")
-    for path, digest in ((engine, identity["engine_sha256"]), (game, identity["unity_sha256"])):
-        with path.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-                raise ValueError("changed test binary")
-    return operation, [str(engine), "--data-dir", str(data), "--unity-dir", str(game.parent)]
+    with ExitStack() as guard:
+        if os.name == "nt":
+            for image in (engine, game):
+                try:
+                    guard.enter_context(image.open("r+b", buffering=0))
+                except PermissionError as exc:
+                    raise BlockingIOError("test package in use or read-only") from exc
+        if _package_digest(folder) != _TEST_PACKAGE_SHA256:
+            raise ValueError("changed test package")
+        for path, digest in ((engine, identity["engine_sha256"]), (game, identity["unity_sha256"])):
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                    raise ValueError("changed test binary")
+        if phase != "trial" or trial is not None:
+            return operation, [str(engine), "--data-dir", str(data), "--unity-dir", str(game.parent)]
+        decision = _resolve_trial(db, saves, identity["world"], operation)
+    # Revalidate after the dialog, including the package hash and child ownership.
+    db.close()
+    return _select_test_command(lifetime, operation if decision == "retry" else None)
 
 
 def _launch_selected_test_pair(lifetime: ExitStack, trial: str | None = None) -> None:
     try:
-        selection = _select_test_command(lifetime, trial)
+        selection = _select_test_command(lifetime, trial, interactive=True)
         if selection is None:
             if trial is not None:
                 raise ValueError("no test installation")
