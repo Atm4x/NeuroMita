@@ -993,6 +993,13 @@ def _select_test_command(lifetime: ExitStack, trial: str | None = None, *,
     if restore is None:
         _transition_path(data, "timeline.sqlite3")
         _transition_path(saves, "user_profile.json")
+        if os.path.lexists(data / "telegram-source.sha256"):
+            marker = _transition_path(data, "telegram-source.sha256")
+            expected = identity.get("telegram_source_sha256")
+            if (identity.get("include_telegram") is not True or not isinstance(expected, str)
+                    or not re.fullmatch("[a-f0-9]{64}", expected) or marker.stat().st_size != 64
+                    or marker.read_bytes() != expected.encode("ascii")):
+                raise ValueError("unapproved Telegram source")
     if trial is not None:
         actor = _transition_path(saves, "trial-actor.txt").read_text(encoding="utf-8")
         if not actor or actor != identity["world"]["actor"] or os.path.lexists(saves / "loaded-world.json"):

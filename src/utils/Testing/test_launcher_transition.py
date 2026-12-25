@@ -309,3 +309,23 @@ def test_restore_never_executes_a_damaged_package(staged, monkeypatch, case):
     finally:
         db.close()
     assert {p: p.read_bytes() for p in base.rglob("*") if p.is_file() and p != journal} == before
+
+
+def test_telegram_draft_requires_reviewed_selection(staged):
+    launcher, root = staged
+    marker = root / "UserData/telegram-source.sha256"
+    marker.write_bytes(b"f" * 64)
+    with pytest.raises(ValueError, match="unapproved Telegram"):
+        launcher._confirmed_test_command()
+    db = sqlite3.connect(root / "selection.sqlite3")
+    try:
+        binding = json.loads(db.execute("SELECT binding FROM selection").fetchone()[0])
+        binding["identity"].update(include_telegram=True, telegram_source_sha256="f" * 64)
+        db.execute("UPDATE selection SET binding=?", (json.dumps(binding),))
+        db.commit()
+    finally:
+        db.close()
+    assert launcher._confirmed_test_command()[0] == "a" * 32
+    marker.write_bytes(b"e" * 64)
+    with pytest.raises(ValueError, match="unapproved Telegram"):
+        launcher._confirmed_test_command()
