@@ -348,6 +348,20 @@ def _effective_requirements_hash() -> str:
     return file_hash(REQ_FILE)
 
 
+def _requirements_match(recorded: object) -> bool:
+    raw = REQ_FILE.read_bytes()
+    if hashlib.sha256(raw).hexdigest() == recorded:
+        return True
+    # Existing core-state files store the raw digest from a Windows or Unix checkout.
+    lf = raw.replace(b"\r\n", b"\n")
+    if b"\r" in lf:
+        return False
+    crlf = lf.replace(b"\n", b"\r\n")
+    if raw not in (lf, crlf):
+        return False
+    return hashlib.sha256(crlf if raw == lf else lf).hexdigest() == recorded
+
+
 def _split_audited_no_deps_requirements(text: str) -> tuple[str, tuple[str, ...]]:
     audited_by_name = {
         re.split(r"[<>=!~@\s]", spec, maxsplit=1)[0].lower(): spec
@@ -486,7 +500,7 @@ def core_is_healthy() -> bool:
     state = _read_core_state()
     if not state or state.get("state_version") != STATE_VERSION:
         return False
-    if state.get("requirements_sha256") != _effective_requirements_hash():
+    if not _requirements_match(state.get("requirements_sha256")):
         return False
     if state.get("python") != _python_identity():
         return False

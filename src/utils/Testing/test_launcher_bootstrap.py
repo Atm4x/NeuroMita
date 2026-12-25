@@ -255,6 +255,24 @@ def test_uv_bootstrap_installs_only_into_private_target(tmp_path, monkeypatch) -
     assert str(launcher.PYTHON.parent / "Scripts") not in " ".join(command)
 
 
+def test_requirements_allow_only_uniform_checkout_line_endings(tmp_path, monkeypatch):
+    launcher = _load_launcher()
+    requirements = tmp_path / "requirements.txt"
+    monkeypatch.setattr(launcher, "REQ_FILE", requirements)
+    lf = b"example==1.0\nsecond==2.0\n"
+    crlf = lf.replace(b"\n", b"\r\n")
+    for installed, incoming in ((lf, crlf), (crlf, lf)):
+        requirements.write_bytes(installed)
+        digest = launcher.file_hash(requirements)
+        requirements.write_bytes(incoming)
+        assert launcher._requirements_match(digest)
+        assert not launcher._requirements_match(None)
+        for changed in (incoming.replace(b"1.0", b"1.1"), incoming.rstrip(),
+                        b"example==1.0\r\nsecond==2.0\n", b"example==1.0\rsecond==2.0\n"):
+            requirements.write_bytes(changed)
+            assert not launcher._requirements_match(digest)
+
+
 def test_core_health_does_not_trust_state_when_files_are_missing(
     tmp_path,
     monkeypatch,
