@@ -901,6 +901,14 @@ def _select_test_command(lifetime: ExitStack) -> tuple[str, list[str]] | None:
     _transition_path(saves, "user_profile.json")
     engine = _transition_path(_transition_path(folder, "Rust", directory=True), "neuromita.exe")
     game = _transition_path(_transition_path(folder, "Unity", directory=True), "NeuroMita.exe")
+    # A previous bootstrap can exit while Rune or Unity still owns the profile.
+    if os.name == "nt":
+        for image in (engine, game):
+            try:
+                with image.open("r+b", buffering=0):
+                    pass
+            except PermissionError as exc:
+                raise BlockingIOError("test package in use or read-only") from exc
     if _package_digest(folder) != _TEST_PACKAGE_SHA256:
         raise ValueError("changed test package")
     for path, digest in ((engine, identity["engine_sha256"]), (game, identity["unity_sha256"])):
@@ -921,7 +929,7 @@ def _launch_selected_test_pair(lifetime: ExitStack) -> None:
         env["NEUROMITA_TEST_SAVE_ROOT"] = str(ROOT / "TestTransition" / "UnitySaves")
         code = subprocess.run(command, cwd=Path(command[0]).parent, env=env).returncode
     except BlockingIOError:
-        log("Тестовая установка уже используется. Закройте её или дождитесь завершения перехода.")
+        log("Не удалось получить доступ к тестовой установке. Закройте игру и Rune, затем проверьте права на папку.")
         raise SystemExit(1) from None
     except Exception:
         log("Не удалось проверить переход. Откройте восстановление тестовой установки.")
