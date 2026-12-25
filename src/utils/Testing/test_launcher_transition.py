@@ -33,9 +33,11 @@ def staged(tmp_path):
     (root / "UnitySaves/user_profile.json").write_text("{}")
     (root / "Rust/neuromita.exe").write_bytes(b"engine")
     (root / "Unity/NeuroMita.exe").write_bytes(b"unity")
-    engine, game = launcher._TEST_PAIR_SHA256 = tuple(hashlib.sha256(s).hexdigest() for s in (b"engine", b"unity"))
+    (root / "Unity/GameAssembly.dll").write_bytes(b"game code")
+    launcher._TEST_PACKAGE_SHA256 = launcher._package_digest(root)
+    engine, game = tuple(hashlib.sha256(s).hexdigest() for s in (b"engine", b"unity"))
     binding = dict(schema=1, scope="hardcore", identity=dict(engine_sha256=engine, unity_sha256=game,
-                                                            world=dict(mode="hardcore")))
+                                                            package_sha256=launcher._TEST_PACKAGE_SHA256, world=dict(mode="hardcore")))
     db = sqlite3.connect(root / "selection.sqlite3")
     db.execute("CREATE TABLE selection(slot INTEGER PRIMARY KEY, binding TEXT, operation TEXT, phase TEXT)")
     db.execute("INSERT INTO selection VALUES (1, ?, ?, 'confirmed')", (json.dumps(binding), operation))
@@ -64,7 +66,7 @@ def test_confirmed_before_core(staged, monkeypatch):
                       "--unity-dir", str(root / "Unity")]]
 
 
-@pytest.mark.parametrize("name", ["Rust/neuromita.exe", "Unity/NeuroMita.exe", "UserData/migration-id",
+@pytest.mark.parametrize("name", ["Rust/neuromita.exe", "Unity/NeuroMita.exe", "Unity/GameAssembly.dll", "UserData/migration-id",
                                   "UnitySaves/migration-id", "UserData/timeline.sqlite3", "UnitySaves/user_profile.json"])
 def test_rejects_missing_or_changed_component(staged, name):
     launcher, root = staged
@@ -96,5 +98,5 @@ def test_no_package_or_wrong_contour(staged):
     (root.parent / "Settings/settings.json").write_text('{"UPDATE_CONTOUR":"release"}')
     with pytest.raises(ValueError):
         launcher._confirmed_test_command()
-    launcher._TEST_PAIR_SHA256 = None
+    launcher._TEST_PACKAGE_SHA256 = None
     assert launcher._confirmed_test_command() is None

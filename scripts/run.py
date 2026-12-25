@@ -814,7 +814,7 @@ def ensure_core_ready() -> bool:
 
 
 # Filled only by a reviewed test package. Never take executable pins from the profile.
-_TEST_PAIR_SHA256: tuple[str, str] | None = None
+_TEST_PACKAGE_SHA256: str | None = None
 
 
 def _transition_path(parent: Path, name: str, *, directory: bool = False) -> Path:
@@ -828,8 +828,26 @@ def _transition_path(parent: Path, name: str, *, directory: bool = False) -> Pat
     return path
 
 
+def _package_digest(folder: Path) -> str:
+    """Fingerprint both immutable installations, never the mutable profiles."""
+    entries = {}
+    pending = [_transition_path(folder, name, directory=True) for name in ("Rust", "Unity")]
+    while pending:
+        parent = pending.pop()
+        for item in parent.iterdir():
+            path = _transition_path(parent, item.name, directory=item.is_dir())
+            if path.is_dir():
+                pending.append(path)
+                continue
+            with path.open("rb") as stream:
+                entries[path.relative_to(folder).as_posix()] = (
+                    os.fstat(stream.fileno()).st_size, hashlib.file_digest(stream, "sha256").hexdigest()
+                )
+    return hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
+
+
 def _confirmed_test_command() -> tuple[str, list[str]] | None:
-    if _TEST_PAIR_SHA256 is None:
+    if _TEST_PACKAGE_SHA256 is None:
         return None
     try:
         folder = _transition_path(ROOT, "TestTransition", directory=True)
@@ -855,7 +873,7 @@ def _confirmed_test_command() -> tuple[str, list[str]] | None:
     record = json.loads(binding)
     identity = record["identity"]
     if (record["schema"] != 1 or record["scope"] != "hardcore" or identity["world"]["mode"] != "hardcore"
-            or (identity["engine_sha256"], identity["unity_sha256"]) != _TEST_PAIR_SHA256):
+            or identity.get("package_sha256") != _TEST_PACKAGE_SHA256):
         raise ValueError("wrong launch pair")
     data = _transition_path(folder, "UserData", directory=True)
     saves = _transition_path(folder, "UnitySaves", directory=True)
@@ -866,7 +884,9 @@ def _confirmed_test_command() -> tuple[str, list[str]] | None:
     _transition_path(saves, "user_profile.json")
     engine = _transition_path(_transition_path(folder, "Rust", directory=True), "neuromita.exe")
     game = _transition_path(_transition_path(folder, "Unity", directory=True), "NeuroMita.exe")
-    for path, digest in zip((engine, game), _TEST_PAIR_SHA256):
+    if _package_digest(folder) != _TEST_PACKAGE_SHA256:
+        raise ValueError("changed test package")
+    for path, digest in ((engine, identity["engine_sha256"]), (game, identity["unity_sha256"])):
         with path.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                 raise ValueError("changed test binary")
@@ -875,10 +895,10 @@ def _confirmed_test_command() -> tuple[str, list[str]] | None:
 
 def _launch_selected_test_pair() -> None:
     try:
-        command = _confirmed_test_command()
-        if command is None:
+        selection = _confirmed_test_command()
+        if selection is None:
             return
-        operation, command = command
+        operation, command = selection
         env = _base_env()
         env["NEUROMITA_TEST_OPERATION"] = operation
         env["NEUROMITA_TEST_SAVE_ROOT"] = str(ROOT / "TestTransition" / "UnitySaves")
