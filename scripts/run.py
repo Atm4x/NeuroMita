@@ -909,7 +909,35 @@ def _resolve_trial(db, saves: Path, world: dict, operation: str) -> str:
     return action
 
 
-def _select_test_command(lifetime: ExitStack, trial: str | None = None, *, interactive: bool = False) -> tuple[str, list[str]] | None:
+def _ask_restore_python() -> bool:
+    from ctypes import windll
+
+    message = ("Вернуть запуск NeuroMita на Python?\n\n"
+               "Откроется прогресс, сохранённый до перехода. Новые записи Rust останутся "
+               "в отдельной копии и не перенесутся обратно в Python.")
+    return windll.user32.MessageBoxW(None, message, "NeuroMita · Возврат к Python", 0x134) == 6
+
+
+def _restore_python(db, operation: str, phase: str) -> None:
+    import zipfile
+
+    _transition_path(ROOT, "requirements.txt")
+    with zipfile.ZipFile(_transition_path(ROOT, "NeuroMita.pyz")) as archive:
+        if not {"__main__.py", "__main__.pyc"}.intersection(archive.namelist()) or archive.testzip() is not None:
+            raise ValueError("invalid original Python application")
+    if not _ask_restore_python():
+        raise SystemExit(0)
+    changed = db.execute("UPDATE selection SET phase='rolled_back' WHERE slot=1 AND operation=? AND phase=?",
+                         (operation, phase))
+    if changed.rowcount != 1:
+        raise ValueError("stale restore request")
+    db.commit()
+    log("Возврат завершён. Откройте NeuroMita обычным способом. Обе копии сохранены.")
+    raise SystemExit(0)
+
+
+def _select_test_command(lifetime: ExitStack, trial: str | None = None, *,
+                         interactive: bool = False, restore: str | None = None) -> tuple[str, list[str]] | None:
     if _TEST_PACKAGE_SHA256 is None:
         return None
     try:
@@ -934,7 +962,10 @@ def _select_test_command(lifetime: ExitStack, trial: str | None = None, *, inter
             raise BlockingIOError("test installation is busy") from exc
         raise
     (binding, operation, phase), = db.execute("SELECT binding, operation, phase FROM selection WHERE slot=1")
-    if trial is not None:
+    if restore is not None:
+        if trial is not None or operation != restore or phase not in ("trial", "confirmed"):
+            raise ValueError("wrong restore target")
+    elif trial is not None:
         if phase != "trial" or trial != operation:
             raise ValueError("wrong trial")
     elif phase in ("original", "rolled_back"):
@@ -959,23 +990,38 @@ def _select_test_command(lifetime: ExitStack, trial: str | None = None, *, inter
     for root in (data, saves):
         if _transition_path(root, "migration-id").read_text(encoding="ascii") != operation:
             raise ValueError("wrong progress root")
-    _transition_path(data, "timeline.sqlite3")
-    _transition_path(saves, "user_profile.json")
+    if restore is None:
+        _transition_path(data, "timeline.sqlite3")
+        _transition_path(saves, "user_profile.json")
     if trial is not None:
         actor = _transition_path(saves, "trial-actor.txt").read_text(encoding="utf-8")
         if not actor or actor != identity["world"]["actor"] or os.path.lexists(saves / "loaded-world.json"):
             raise ValueError("invalid or already answered trial")
-    engine = _transition_path(_transition_path(folder, "Rust", directory=True), "neuromita.exe")
-    game = _transition_path(_transition_path(folder, "Unity", directory=True), "NeuroMita.exe")
+    def image_path(component: str, name: str) -> Path | None:
+        parent = _transition_path(folder, component, directory=True)
+        try:
+            return _transition_path(parent, name)
+        except FileNotFoundError:
+            if restore is None:
+                raise
+            return None
+
+    engine = image_path("Rust", "neuromita.exe")
+    game = image_path("Unity", "NeuroMita.exe")
     # A previous bootstrap can exit while Rune or Unity still owns the profile.
     with ExitStack() as guard:
         if os.name == "nt":
             for image in (engine, game):
+                if image is None:
+                    continue
                 try:
                     guard.enter_context(image.open("r+b", buffering=0))
                 except PermissionError as exc:
                     raise BlockingIOError("test package in use or read-only") from exc
-        if _package_digest(folder) != _TEST_PACKAGE_SHA256:
+        if restore is not None:
+            # A damaged Rust package must never be executed or prevent returning to the original app.
+            _restore_python(db, operation, phase)
+        if engine is None or game is None or _package_digest(folder) != _TEST_PACKAGE_SHA256:
             raise ValueError("changed test package")
         for path, digest in ((engine, identity["engine_sha256"]), (game, identity["unity_sha256"])):
             with path.open("rb") as stream:
@@ -989,11 +1035,11 @@ def _select_test_command(lifetime: ExitStack, trial: str | None = None, *, inter
     return _select_test_command(lifetime, operation if decision == "retry" else None)
 
 
-def _launch_selected_test_pair(lifetime: ExitStack, trial: str | None = None) -> None:
+def _launch_selected_test_pair(lifetime: ExitStack, trial: str | None = None, *, restore: str | None = None) -> None:
     try:
-        selection = _select_test_command(lifetime, trial, interactive=True)
+        selection = _select_test_command(lifetime, trial, interactive=True, restore=restore)
         if selection is None:
-            if trial is not None:
+            if trial is not None or restore is not None:
                 raise ValueError("no test installation")
             return
         operation, command = selection
@@ -1005,19 +1051,25 @@ def _launch_selected_test_pair(lifetime: ExitStack, trial: str | None = None) ->
         log("Не удалось получить доступ к тестовой установке. Закройте игру и Rune, затем проверьте права на папку.")
         raise SystemExit(1) from None
     except Exception:
-        log("Не удалось проверить переход. Откройте восстановление тестовой установки.")
+        if restore is not None:
+            log("Возврат отменён. Проверьте исходную установку Python и соответствие копий. Прогресс сохранён.")
+        else:
+            log("Не удалось проверить переход. Для возврата откройте TestTransition/Restore-Python.cmd.")
         raise SystemExit(1) from None
     raise SystemExit(_normalize_child_exit_code(code))
 
 
 def main() -> None:
-    trial = None
-    if sys.argv[1:2] == ["--test-transition"]:
+    trial = restore = None
+    if sys.argv[1:2] in (["--test-transition"], ["--restore-python"]):
         if len(sys.argv) != 3 or not re.fullmatch("[a-f0-9]{32}", sys.argv[2]):
             raise SystemExit(2)
-        trial = sys.argv[2]
+        if sys.argv[1] == "--restore-python":
+            restore = sys.argv[2]
+        else:
+            trial = sys.argv[2]
     with ExitStack() as lifetime:
-        _launch_selected_test_pair(lifetime, trial)
+        _launch_selected_test_pair(lifetime, trial, restore=restore)
         _launch_python()
 
 

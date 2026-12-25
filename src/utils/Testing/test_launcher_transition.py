@@ -257,3 +257,55 @@ def test_native_recovery_choices(staged, monkeypatch, status, button, action):
 
     monkeypatch.setattr(ctypes, "windll", SimpleNamespace(user32=SimpleNamespace(MessageBoxW=choose)), raising=False)
     assert staged[0]._ask_trial_action(status) == action
+
+
+@pytest.mark.parametrize("case", ["confirmed", "trial", "missing_image", "cancel", "stale", "bad_zip", "no_entry",
+                                  "wrong_contour", "changed_marker", "busy", "unpinned", "missing_journal"])
+def test_restore_never_executes_a_damaged_package(staged, monkeypatch, case):
+    import zipfile
+
+    launcher, root = staged
+    base = root.parent
+    (base / "requirements.txt").write_text("fixture")
+    with zipfile.ZipFile(base / "NeuroMita.pyz", "w") as archive:
+        archive.writestr("other.py" if case == "no_entry" else "__main__.py", "raise SystemExit(99)")
+    (root / "Unity/GameAssembly.dll").write_bytes(b"damaged")
+    phase = "trial" if case == "trial" else "confirmed"
+    token = ("b" if case == "stale" else "a") * 32
+    if case == "wrong_contour":
+        (base / "Settings/settings.json").write_text('{"UPDATE_CONTOUR":"release"}')
+    if case == "missing_image":
+        (root / "Rust/neuromita.exe").rename(root / "Rust/missing.exe")
+    if case == "bad_zip":
+        (base / "NeuroMita.pyz").write_bytes(b"broken")
+    if case == "changed_marker":
+        (root / "UserData/migration-id").write_text("b" * 32)
+    if case == "unpinned":
+        launcher._TEST_PACKAGE_SHA256 = None
+    journal = root / "selection.sqlite3"
+    if case == "missing_journal":
+        journal = journal.rename(root / "absent.sqlite3")
+    before = {p: p.read_bytes() for p in base.rglob("*") if p.is_file() and p != journal}
+    monkeypatch.setattr(sys, "argv", ["run.py", "--restore-python", token])
+    monkeypatch.setattr(launcher, "_launch_python", lambda: pytest.fail("unexpected launch"))
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: pytest.fail("unexpected child"))
+    prompts = []
+    monkeypatch.setattr(launcher, "_ask_restore_python", lambda: prompts.append(True) or case != "cancel")
+    db = sqlite3.connect(journal, timeout=0)
+    try:
+        db.execute("UPDATE selection SET phase=?", (phase,))
+        db.commit()
+        if case == "busy":
+            db.execute("BEGIN IMMEDIATE")
+        with pytest.raises(SystemExit) as result:
+            launcher.main()
+        allowed = case in ("confirmed", "trial", "missing_image", "cancel")
+        assert result.value.code == int(not allowed)
+        assert prompts == ([True] if allowed else [])
+        expected = "rolled_back" if allowed and case != "cancel" else phase
+        assert db.execute("SELECT phase FROM selection").fetchone()[0] == expected
+        if expected == "rolled_back":
+            assert launcher._confirmed_test_command() is None
+    finally:
+        db.close()
+    assert {p: p.read_bytes() for p in base.rglob("*") if p.is_file() and p != journal} == before
