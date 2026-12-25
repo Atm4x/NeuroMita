@@ -914,6 +914,8 @@ def _resolve_trial(db, saves: Path, world: dict, operation: str) -> str:
         return action
     if action != "rollback" and not (action == "confirm" and status == "loaded"):
         raise ValueError("invalid trial decision")
+    if action == "rollback":
+        _validate_original_python()
     phase = "confirmed" if action == "confirm" else "rolled_back"
     changed = db.execute("UPDATE selection SET phase=? WHERE slot=1 AND operation=? AND phase='trial'",
                          (phase, operation))
@@ -932,15 +934,20 @@ def _ask_restore_python() -> bool:
     return windll.user32.MessageBoxW(None, message, "NeuroMita · Возврат к Python", 0x134) == 6
 
 
-def _restore_python(db, operation: str, phase: str) -> None:
+def _validate_original_python() -> None:
     import zipfile
 
     _transition_path(ROOT, "requirements.txt")
     with zipfile.ZipFile(_transition_path(ROOT, "NeuroMita.pyz")) as archive:
         if not {"__main__.py", "__main__.pyc"}.intersection(archive.namelist()) or archive.testzip() is not None:
             raise ValueError("invalid original Python application")
+
+
+def _restore_python(db, operation: str, phase: str) -> None:
+    _validate_original_python()
     if not _ask_restore_python():
         raise SystemExit(0)
+    _validate_original_python()
     changed = db.execute("UPDATE selection SET phase='rolled_back' WHERE slot=1 AND operation=? AND phase=?",
                          (operation, phase))
     if changed.rowcount != 1:
@@ -1019,8 +1026,8 @@ def _select_test_command(lifetime: ExitStack, trial: str | None = None, *,
         if not actor or actor != identity["world"]["actor"] or os.path.lexists(saves / "loaded-world.json"):
             raise ValueError("invalid or already answered trial")
     def image_path(component: str, name: str) -> Path | None:
-        parent = _transition_path(folder, component, directory=True)
         try:
+            parent = _transition_path(folder, component, directory=True)
             return _transition_path(parent, name)
         except FileNotFoundError:
             if restore is None:

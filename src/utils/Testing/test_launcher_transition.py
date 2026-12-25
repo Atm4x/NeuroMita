@@ -6,6 +6,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -189,11 +190,16 @@ def test_explicit_trial_never_falls_through_to_python(staged, monkeypatch, opera
 @pytest.mark.parametrize("receipt,decision,expected", [
     ("interrupted", "retry", "trial"), ("interrupted", "rollback", "rolled_back"),
     ("loaded", "confirm", "confirmed"), ("loaded", "rollback", "rolled_back"),
+    pytest.param("interrupted", "rollback", "trial", id="missing-original-python"),
     ("loaded", "cancel", "trial"), ("mismatch", "rollback", "rolled_back"),
     ("mismatch", "confirm", "trial"), ("interrupted", "confirm", "trial"),
 ])
 def test_pending_on_next_launch(staged, monkeypatch, receipt, decision, expected):
     launcher, root = staged
+    if expected == "rolled_back":
+        (root.parent / "requirements.txt").write_text("fixture")
+        with zipfile.ZipFile(root.parent / "NeuroMita.pyz", "w") as archive:
+            archive.writestr("__main__.py", "pass")
     saves = root / "UnitySaves"
     db = sqlite3.connect(root / "selection.sqlite3", timeout=0)
     try:
@@ -231,7 +237,7 @@ def test_pending_on_next_launch(staged, monkeypatch, receipt, decision, expected
         else:
             with pytest.raises(SystemExit) as result:
                 launcher.main()
-            invalid = decision == "confirm" and receipt != "loaded"
+            invalid = decision in ("confirm", "rollback") and expected == "trial"
             assert result.value.code == int(invalid)
             assert launches == ([] if invalid or decision == "cancel" else ["rust"])
         assert db.execute("SELECT phase FROM selection").fetchone()[0] == expected
@@ -259,11 +265,30 @@ def test_native_recovery_choices(staged, monkeypatch, status, button, action):
     assert staged[0]._ask_trial_action(status) == action
 
 
-@pytest.mark.parametrize("case", ["confirmed", "trial", "missing_image", "cancel", "stale", "bad_zip", "no_entry",
+def test_restore_revalidates_original_after_prompt(staged, monkeypatch):
+    launcher, root = staged
+    (root.parent / "requirements.txt").write_text("fixture")
+    app = root.parent / "NeuroMita.pyz"
+    with zipfile.ZipFile(app, "w") as archive:
+        archive.writestr("__main__.py", "pass")
+
+    def decide():
+        app.write_bytes(b"interrupted update")
+        return True
+
+    monkeypatch.setattr(launcher, "_ask_restore_python", decide)
+    monkeypatch.setattr(sys, "argv", ["run.py", "--restore-python", "a" * 32])
+    with pytest.raises(SystemExit) as result:
+        launcher.main()
+    assert result.value.code == 1
+    assert app.read_bytes() == b"interrupted update"
+    assert launcher._confirmed_test_command()[0] == "a" * 32
+
+
+@pytest.mark.parametrize("case", ["confirmed", "trial", "missing_image", "no_rust", "no_unity",
+                                  "cancel", "stale", "bad_zip", "no_entry",
                                   "wrong_contour", "changed_marker", "busy", "unpinned", "missing_journal"])
 def test_restore_never_executes_a_damaged_package(staged, monkeypatch, case):
-    import zipfile
-
     launcher, root = staged
     base = root.parent
     (base / "requirements.txt").write_text("fixture")
@@ -276,6 +301,8 @@ def test_restore_never_executes_a_damaged_package(staged, monkeypatch, case):
         (base / "Settings/settings.json").write_text('{"UPDATE_CONTOUR":"release"}')
     if case == "missing_image":
         (root / "Rust/neuromita.exe").rename(root / "Rust/missing.exe")
+    if case in ("no_rust", "no_unity"):
+        (root / ("Rust" if case == "no_rust" else "Unity")).rename(root / "absent")
     if case == "bad_zip":
         (base / "NeuroMita.pyz").write_bytes(b"broken")
     if case == "changed_marker":
@@ -299,7 +326,7 @@ def test_restore_never_executes_a_damaged_package(staged, monkeypatch, case):
             db.execute("BEGIN IMMEDIATE")
         with pytest.raises(SystemExit) as result:
             launcher.main()
-        allowed = case in ("confirmed", "trial", "missing_image", "cancel")
+        allowed = case in ("confirmed", "trial", "missing_image", "no_rust", "no_unity", "cancel")
         assert result.value.code == int(not allowed)
         assert prompts == ([True] if allowed else [])
         expected = "rolled_back" if allowed and case != "cancel" else phase
