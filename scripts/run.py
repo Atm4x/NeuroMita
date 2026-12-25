@@ -852,7 +852,7 @@ def _confirmed_test_command() -> tuple[str, list[str]] | None:
         return _select_test_command(lifetime)
 
 
-def _select_test_command(lifetime: ExitStack) -> tuple[str, list[str]] | None:
+def _select_test_command(lifetime: ExitStack, trial: str | None = None) -> tuple[str, list[str]] | None:
     if _TEST_PACKAGE_SHA256 is None:
         return None
     try:
@@ -877,9 +877,14 @@ def _select_test_command(lifetime: ExitStack) -> tuple[str, list[str]] | None:
             raise BlockingIOError("test installation is busy") from exc
         raise
     (binding, operation, phase), = db.execute("SELECT binding, operation, phase FROM selection WHERE slot=1")
-    if phase in ("original", "rolled_back"):
+    if trial is not None:
+        if phase != "trial" or trial != operation:
+            raise ValueError("wrong trial")
+    elif phase in ("original", "rolled_back"):
         return None
-    if phase != "confirmed" or not re.fullmatch("[a-f0-9]{32}", operation):
+    elif phase != "confirmed":
+        raise ValueError("unresolved trial")
+    if not re.fullmatch("[a-f0-9]{32}", operation):
         raise ValueError("unresolved trial")
     settings = _transition_path(ROOT, "Settings", directory=True)
     marker = json.loads(_transition_path(settings, "distribution.json").read_bytes())
@@ -899,6 +904,10 @@ def _select_test_command(lifetime: ExitStack) -> tuple[str, list[str]] | None:
             raise ValueError("wrong progress root")
     _transition_path(data, "timeline.sqlite3")
     _transition_path(saves, "user_profile.json")
+    if trial is not None:
+        actor = _transition_path(saves, "trial-actor.txt").read_text(encoding="utf-8")
+        if not actor or actor != identity["world"]["actor"] or os.path.lexists(saves / "loaded-world.json"):
+            raise ValueError("invalid or already answered trial")
     engine = _transition_path(_transition_path(folder, "Rust", directory=True), "neuromita.exe")
     game = _transition_path(_transition_path(folder, "Unity", directory=True), "NeuroMita.exe")
     # A previous bootstrap can exit while Rune or Unity still owns the profile.
@@ -918,10 +927,12 @@ def _select_test_command(lifetime: ExitStack) -> tuple[str, list[str]] | None:
     return operation, [str(engine), "--data-dir", str(data), "--unity-dir", str(game.parent)]
 
 
-def _launch_selected_test_pair(lifetime: ExitStack) -> None:
+def _launch_selected_test_pair(lifetime: ExitStack, trial: str | None = None) -> None:
     try:
-        selection = _select_test_command(lifetime)
+        selection = _select_test_command(lifetime, trial)
         if selection is None:
+            if trial is not None:
+                raise ValueError("no test installation")
             return
         operation, command = selection
         env = _base_env()
@@ -938,8 +949,13 @@ def _launch_selected_test_pair(lifetime: ExitStack) -> None:
 
 
 def main() -> None:
+    trial = None
+    if sys.argv[1:2] == ["--test-transition"]:
+        if len(sys.argv) != 3 or not re.fullmatch("[a-f0-9]{32}", sys.argv[2]):
+            raise SystemExit(2)
+        trial = sys.argv[2]
     with ExitStack() as lifetime:
-        _launch_selected_test_pair(lifetime)
+        _launch_selected_test_pair(lifetime, trial)
         _launch_python()
 
 

@@ -171,3 +171,16 @@ app.main()
             if process.poll() is None:
                 process.kill()
     assert launcher._confirmed_test_command()[0] == "a" * 32
+
+
+@pytest.mark.parametrize("operation", ["", "not-an-id", "b" * 32, "a" * 32])
+def test_explicit_trial_never_falls_through_to_python(staged, monkeypatch, operation):
+    launcher, root = staged
+    monkeypatch.setattr(sys, "argv", ["run.py", "--test-transition", operation])
+    monkeypatch.setattr(launcher, "_launch_python", lambda: pytest.fail("unexpected Python fallback"))
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: pytest.fail("unexpected Rune launch"))
+    for pin in (launcher._TEST_PACKAGE_SHA256, None):
+        launcher._TEST_PACKAGE_SHA256 = pin
+        with pytest.raises(SystemExit) as result:
+            launcher.main()
+        assert result.value.code in (1, 2)
