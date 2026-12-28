@@ -239,6 +239,36 @@ def publish_ci():
     check_assets(public_release(), expected)
 
 
+def verify_public(folder):
+    expected = local(folder)
+    files = check_assets(public_release(), expected)
+    require("releases-manifest.json" in files, "Missing catalog")
+    from services.release_catalog import manifest_download_url, parse_release_manifest
+    from utils.release_assets import find_latest_python_full, find_latest_unity_asset, parse_release
+    from urllib.request import urlopen
+
+    with urlopen(manifest_download_url(REPO), timeout=60) as response:
+        manifest = json.load(response)
+    require(manifest["channels"]["stable"] == tag(), "Wrong stable channel")
+    releases = [parse_release(r) for r in parse_release_manifest(manifest, expected_repository=REPO)]
+    for kind, pick in (("Unity", find_latest_unity_asset), ("Python", find_latest_python_full)):
+        selected, file = pick(releases, "stable")
+        require(selected and selected.tag == tag() and file and file.url == url(kind),
+                "Wrong public catalog entry for " + kind)
+    for kind, pin in expected.items():
+        total = 0
+        checksum = hashlib.sha256()
+        with urlopen(pin["url"], timeout=120) as response:
+            require(response.geturl().startswith("https://"), "Insecure redirect")
+            while chunk := response.read(1024 * 1024):
+                total += len(chunk)
+                require(total <= pin["size"], "Oversized " + kind)
+                checksum.update(chunk)
+        require(total == pin["size"] and checksum.hexdigest() == pin["sha256"],
+                "Public download mismatch for " + kind)
+        print("Verified public download", asset(kind), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("stamp", "check", "draft", "dispatch", "publish-ci", "verify"))
@@ -258,8 +288,7 @@ def main():
     elif args.action == "dispatch":
         dispatch(folder)
     elif args.action == "verify":
-        files = check_assets(public_release(), local(folder))
-        require("releases-manifest.json" in files, "Missing catalog")
+        verify_public(folder)
     else:
         local(folder, stamp=args.action == "stamp")
 

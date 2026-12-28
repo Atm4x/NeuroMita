@@ -1,5 +1,7 @@
 """Offline release checks. No token, remote Git operations or application startup."""
 import io
+import hashlib
+import json
 import itertools
 from pathlib import Path
 import sys
@@ -39,6 +41,35 @@ class DeliveryTests(unittest.TestCase):
             releases = [parse_release(e) for e in entries]
             for kind, pick in (("Unity", find_latest_unity_asset), ("Python", find_latest_python_full)):
                 self.assertEqual(pick(releases, "stable")[1].url, delivery.url(kind))
+
+    def test_public_downloads_and_corruption(self):
+        class Download(io.BytesIO):
+            def geturl(self):
+                return "https://example.org/asset"
+
+        data = {}
+        for file in self.files:
+            payload = file["name"].encode()
+            file.update(size=len(payload), digest="sha256:" + hashlib.sha256(payload).hexdigest())
+            data[file["browser_download_url"]] = payload
+        expected = {kind: dict(url=delivery.url(kind), size=len(data[delivery.url(kind)]),
+                              sha256=hashlib.sha256(data[delivery.url(kind)]).hexdigest())
+                    for kind in delivery.PARTS}
+        self.item.update(draft=False, published_at="2026-01-01T00:00:00Z")
+        manifest = build_release_manifest(delivery.REPO, [self.item], stable_tag=delivery.tag())
+        self.files.append(dict(name="releases-manifest.json"))
+        def fetch(url, timeout):
+            if url.endswith("/releases-manifest.json"):
+                return Download(json.dumps(manifest).encode())
+            return Download(data[url])
+
+        with patch.object(delivery, "local", return_value=expected), \
+                patch.object(delivery, "public_release", return_value=self.item), \
+                patch("urllib.request.urlopen", side_effect=fetch):
+            delivery.verify_public(ROOT)
+            data[delivery.url("Rust")] = b"x"
+            with self.assertRaisesRegex(ValueError, "Public download mismatch"):
+                delivery.verify_public(ROOT)
 
     def test_incomplete_duplicate_and_unexpected(self):
         for assets in (self.files[:-1], self.files + self.files[:1],
