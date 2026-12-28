@@ -134,10 +134,13 @@ def local(folder, stamp=False):
 def release(optional=False):
     for delay in (0, 2, 4, 8, 12):
         time.sleep(delay)
-        matches = [r for r in api("releases?per_page=100") if r["tag_name"] == tag()]
+        page = api("releases?per_page=100")
+        matches = [r for r in page if r["tag_name"] == tag()]
         if matches:
             break
         if optional:
+            require(not any(r["draft"] and r["name"] == "NeuroMita " + tag()
+                            for r in page), "A draft with this title lost its tag. Check its ID.")
             return None
     require(len(matches) == 1, "Expected exactly one transition release")
     item = api("releases/" + str(matches[0]["id"]))
@@ -235,7 +238,7 @@ def publish_ci():
     if item["draft"]:
         require(not api("git/matching-refs/tags/" + tag()), "Tag already exists")
         api("releases/" + str(item["id"]), "--method", "PATCH", "-F", "draft=false",
-            "-f", "make_latest=true")
+            "-f", "tag_name=" + tag(), "-f", "target_commitish=" + head(), "-f", "make_latest=true")
     check_assets(public_release(), expected)
 
 

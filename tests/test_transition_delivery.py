@@ -104,6 +104,12 @@ class DeliveryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Wrong release target"):
                 delivery.release()
 
+    def test_draft_with_lost_tag_cannot_be_duplicated(self):
+        item = dict(self.item, tag_name="untagged-fixture")
+        with patch.object(delivery, "api", return_value=[item]):
+            with self.assertRaisesRegex(ValueError, "lost its tag"):
+                delivery.release(optional=True)
+
     def test_cannot_publish_from_staging_branch(self):
         with patch.dict(delivery.os.environ, {"GITHUB_REF": "refs/heads/codex/test"}), \
                 patch.object(delivery, "api") as api, self.assertRaises(ValueError):
