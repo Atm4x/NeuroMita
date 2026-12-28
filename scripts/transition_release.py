@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -130,10 +131,16 @@ def local(folder, stamp=False):
     return result
 
 
-def release():
-    matches = [r for r in api("releases?per_page=100") if r["tag_name"] == tag()]
+def release(optional=False):
+    for delay in (0, 2, 4, 8, 12):
+        time.sleep(delay)
+        matches = [r for r in api("releases?per_page=100") if r["tag_name"] == tag()]
+        if matches:
+            break
+        if optional:
+            return None
     require(len(matches) == 1, "Expected exactly one transition release")
-    item = matches[0]
+    item = api("releases/" + str(matches[0]["id"]))
     require(item["target_commitish"] == head() and not item["prerelease"], "Wrong release target")
     return item
 
@@ -167,10 +174,20 @@ def draft(folder, notes):
     branch = command("git", "branch", "--show-current")
     require(branch.startswith("codex/"), "Use a dedicated staging branch")
     command("git", "push", "origin", f"HEAD:refs/heads/{branch}")
-    command("gh", "release", "create", tag(), "--repo", REPO, "--draft", "--target", head(),
-            "--title", "NeuroMita " + tag(), "--notes-file", str(notes))
-    require(release()["draft"], "Expected draft")
+    item = release(optional=True)
+    if item is None:
+        command("gh", "release", "create", tag(), "--repo", REPO, "--draft", "--target", head(),
+                "--title", "NeuroMita " + tag(), "--notes-file", str(notes))
+        item = release()
+    require(item["draft"], "Expected draft")
+    existing = {a["name"]: a for a in item["assets"]}
+    require(set(existing) <= {asset(k) for k in PARTS}, "Unexpected draft assets")
     for kind in PARTS:
+        if asset(kind) in existing:
+            remote = existing[asset(kind)]
+            require(remote["state"] == "uploaded" and remote["size"] == expected[kind]["size"]
+                    and remote["digest"] == "sha256:" + expected[kind]["sha256"], "Draft differs")
+            continue
         command("gh", "release", "upload", tag(), str(folder / asset(kind)), "--repo", REPO)
         print("Uploaded", kind, flush=True)
     check_assets(release(), expected)
@@ -186,7 +203,11 @@ def dispatch(folder):
 
 
 def public_release():
-    item = api("releases/latest")
+    for delay in (0, 2, 4, 8, 12):
+        time.sleep(delay)
+        item = api("releases/latest")
+        if item["tag_name"] == tag():
+            break
     require(item["tag_name"] == tag() and not item["draft"], "Release is not latest")
     require(api("git/ref/tags/" + tag())["object"]["sha"] == head(), "Wrong published tag")
     return item
