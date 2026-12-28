@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from types import ModuleType
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -58,9 +59,13 @@ def activate(archive, root, env):
         (root / "run.bat").write_bytes(b"@echo off\r\necho OK>activation.txt\r\nexit /b 0\r\n")
         subprocess.run([str(root / "Launcher.exe")], cwd=root, env=env, timeout=30, check=True,
                        stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
-        require((root / "activation.txt").is_file(), "Missing activation signal")
+        # Launcher exits immediately after delegating to a separate process.
+        signal = root / "activation.txt"
+        deadline = time.monotonic() + 30
+        while not signal.is_file() or not signal.stat().st_size:
+            require(time.monotonic() < deadline, "Missing activation signal")
+            time.sleep(0.1)
         require((root / "NeuroMita.pyz").read_bytes() == source.read("NeuroMita.pyz"), "Activation failed")
-        (root / "run.bat").write_bytes(source.read("run.bat"))
     require((root / "Histories/world.db").read_bytes() == b"fixture", "History changed")
     require((root / "Settings/settings.json").read_bytes() == b'{"UPDATE_CONTOUR":"test"}',
             "Preferences changed")
