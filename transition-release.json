@@ -3,16 +3,16 @@
   "pins": {
     "Rust": {
       "url": "https://github.com/Atm4x/NeuroMita/releases/download/v2026.12.29/RustBuild-v2026.12.29.zip",
-      "size": 65271660,
-      "sha256": "fe3204f048288e46bb046d4770d18c94798b161fe42f0b5ba7a14c178b623e1d"
+      "size": 65445860,
+      "sha256": "2fa4e01015848fe0c1eb54bdb277d1308f1930d1dfaeda662fdadb0e26e03cf7"
     },
     "Unity": {
       "url": "https://github.com/Atm4x/NeuroMita/releases/download/v2026.12.29/UnityBuild-v2026.12.29.zip",
       "size": 493520739,
       "sha256": "ec77faaa4872639720f54b92642e6c2b0609b9131246f62724477c02860f549f"
     },
-    "package_sha256": "dc8fee05306c5f1be86821bd897448f9b7f61bc5f0d03b30bf2b249baf0e2d11",
-    "disk_bytes": 3445681579
+    "package_sha256": "1982f0fc351b18638406c38b9d21be84ce440d0309e021f833d39b5d25f78e16",
+    "disk_bytes": 3446810147
   },
-  "python_payload_sha256": "7527fbf23bf40f4c5d95d2c18b53a2ae04fdf2282ee57c4aaf1501cf451d7e71"
+  "python_payload_sha256": "04fb7f1369a711e5b5450c1c76e14919442293c82d8bafa8454c469f9475896c"
 }
