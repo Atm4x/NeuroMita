@@ -1,0 +1,84 @@
+"""Offline release checks. No token, remote Git operations or application startup."""
+import io
+import itertools
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "src"))
+import transition_release as delivery
+from services.release_catalog import build_release_manifest, parse_release_manifest
+from utils.release_assets import find_latest_python_full, find_latest_unity_asset, parse_release
+
+
+class DeliveryTests(unittest.TestCase):
+    def setUp(self):
+        plan = delivery.config()
+        self.expected = {k: plan["pins"][k] for k in ("Rust", "Unity")}
+        self.expected["Python"] = dict(sha256="0" * 64, size=1, url=delivery.url("Python"))
+        self.files = [
+            dict(name=delivery.asset(k), browser_download_url=pin["url"], state="uploaded",
+                 size=pin["size"], digest="sha256:" + pin["sha256"])
+            for k, pin in self.expected.items()
+        ]
+        self.item = dict(tag_name=delivery.tag(), name="NeuroMita " + delivery.tag(),
+                         draft=True, prerelease=False, assets=self.files)
+
+    def test_all_orders_and_published_catalog(self):
+        for order in itertools.permutations(self.files):
+            item = dict(self.item, assets=list(order))
+            delivery.check_assets(item, self.expected)
+            item.update(draft=False, published_at="2026-01-01T00:00:00Z")
+            manifest = build_release_manifest(delivery.REPO, [item], stable_tag=delivery.tag())
+            self.assertEqual(manifest["channels"]["stable"], delivery.tag())
+            entries = parse_release_manifest(manifest, expected_repository=delivery.REPO)
+            releases = [parse_release(e) for e in entries]
+            for kind, pick in (("Unity", find_latest_unity_asset), ("Python", find_latest_python_full)):
+                self.assertEqual(pick(releases, "stable")[1].url, delivery.url(kind))
+
+    def test_incomplete_duplicate_and_unexpected(self):
+        for assets in (self.files[:-1], self.files + self.files[:1],
+                       self.files + [dict(name="profile.zip")]):
+            with self.assertRaises(ValueError):
+                delivery.check_assets(dict(self.item, assets=assets), self.expected)
+
+    def test_unfinished_and_changed_attachments(self):
+        for field in ("size", "digest", "state"):
+            for file in self.files:
+                with patch.dict(file, {field: None}), self.assertRaises(ValueError):
+                    delivery.check_assets(self.item, self.expected)
+
+    def test_wrong_published_url(self):
+        self.item.update(draft=False)
+        self.files[0]["browser_download_url"] += ".bak"
+        with self.assertRaises(ValueError):
+            delivery.check_assets(self.item, self.expected)
+
+    def test_private_files_rejected(self):
+        for path in ("Settings/settings.json", "Histories/world.db", "../key", "TestTransition/file"):
+            with ZipFile(io.BytesIO(), "w") as archive:
+                archive.writestr(path, b"x")
+                with self.assertRaisesRegex(ValueError, "Unexpected entry"):
+                    delivery.payload_hash(archive)
+
+    def test_retry_visibility_but_refuse_different_target(self):
+        item = dict(self.item, id=1, target_commitish="a" * 40)
+        with patch.object(delivery, "head", return_value="b" * 40), \
+                patch.object(delivery.time, "sleep"), \
+                patch.object(delivery, "api", side_effect=[[], [item], item]):
+            with self.assertRaisesRegex(ValueError, "Wrong release target"):
+                delivery.release()
+
+    def test_cannot_publish_from_staging_branch(self):
+        with patch.dict(delivery.os.environ, {"GITHUB_REF": "refs/heads/codex/test"}), \
+                patch.object(delivery, "api") as api, self.assertRaises(ValueError):
+            delivery.publish_ci()
+        api.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

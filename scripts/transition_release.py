@@ -146,7 +146,9 @@ def release(optional=False):
 
 
 def check_assets(item, expected):
+    require(item["tag_name"] == tag() and not item["prerelease"], "Wrong release channel")
     by_name = {a["name"]: a for a in item["assets"]}
+    require(len(by_name) == len(item["assets"]), "Duplicate release assets")
     names = {asset(k) for k in PARTS}
     require(set(by_name) - (set() if item["draft"] else {"releases-manifest.json"}) == names,
             "Unexpected or missing release assets")
@@ -225,7 +227,7 @@ def publish_ci():
         path = Path(tmp) / asset("Python")
         with path.open("xb") as stream:
             subprocess.run(["gh", "api", "-H", "Accept: application/octet-stream",
-                            assets[path.name]["url"]], stdout=stream, check=True)
+                            f"{API}/releases/assets/{assets[path.name]['id']}"], stdout=stream, check=True)
         verify_python(path, plan)
         expected["Python"] = dict(sha256=digest(path), size=path.stat().st_size, url=url("Python"))
     check_assets(release(), expected)
