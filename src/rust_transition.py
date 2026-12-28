@@ -10,6 +10,7 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import time
 import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -136,7 +137,63 @@ def _snapshot(root, work):
             raise RuntimeError("History changed during transfer")
 
 
-def _import_world(snapshot: Path | None, engine: Path, data: Path) -> None:
+_HISTORY_POLL_SECONDS = 5
+_HISTORY_IDLE_SECONDS = 600
+
+
+def _import_activity(process, data: Path):
+    # Rust may spend minutes replaying history without writing to SQLite.
+    cpu = None
+    if os.name == "nt":
+        import ctypes
+        times = (ctypes.c_ulonglong * 4)()
+        # Borrow the child handle owned by Popen, never reopen a potentially reused PID.
+        handle = ctypes.c_void_p(int(process._handle))
+        pointers = [ctypes.byref(times, i * ctypes.sizeof(ctypes.c_ulonglong)) for i in range(4)]
+        if ctypes.windll.kernel32.GetProcessTimes(handle, *pointers):
+            cpu = times[2] + times[3]
+    files = []
+    for path in data.glob("timeline.sqlite3*"):
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        files.append((path.name, info.st_size, info.st_mtime_ns))
+    return cpu, sorted(files)
+
+
+def _run_import(args, data: Path, sessions: int, events: int, progress: Callable[[str], None]) -> bytes:
+    started = time.monotonic()
+    last_active = started
+    progress(f"History 0 {sessions} {events}")
+    with subprocess.Popen(args, cwd=Path(args[0]).parent, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
+        try:
+            activity = _import_activity(process, data)
+            while True:
+                try:
+                    output, _ = process.communicate(timeout=_HISTORY_POLL_SECONDS)
+                    break
+                except subprocess.TimeoutExpired:
+                    now = time.monotonic()
+                    current = _import_activity(process, data)
+                    if current != activity:
+                        last_active, activity = now, current
+                    elif now - last_active >= _HISTORY_IDLE_SECONDS and process.poll() is None:
+                        raise TimeoutError("Rust history import stopped responding")
+                    progress(f"History {int(now - started)} {sessions} {events}")
+        except BaseException:
+            if process.poll() is None:
+                process.kill()
+            process.communicate()
+            raise
+        if process.returncode:
+            raise RuntimeError(f"Rust history import failed (exit {process.returncode})")
+        return output
+
+
+def _import_world(snapshot: Path | None, engine: Path, data: Path, progress: Callable[[str], None]) -> None:
     from datetime import datetime
     from rust_history import export_sessions
 
@@ -164,12 +221,9 @@ def _import_world(snapshot: Path | None, engine: Path, data: Path) -> None:
         if sessions or knowledge:
             args.append("--canonical-owners")
 
-    result = subprocess.run(args, cwd=engine.parent, stdin=subprocess.DEVNULL,
-                            capture_output=True, timeout=600,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    if result.returncode:
-        raise RuntimeError(f"Rust history import failed (exit {result.returncode})")
-    report = json.loads(result.stdout)
+    output = _run_import(args, data, sessions, count, progress)
+    progress("History check")
+    report = json.loads(output)
     if (report.get("profile_ready") is not True or report["events"] != count
             or not report["sqlite_replay_verified"] or (sessions and report["sessions"] != sessions)):
         raise ValueError("Incomplete history transfer")
@@ -179,7 +233,7 @@ def _import_world(snapshot: Path | None, engine: Path, data: Path) -> None:
         if (db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
                 or db.execute("PRAGMA foreign_key_check").fetchone()):
             raise ValueError("Inconsistent Rust timeline")
-    (data / "migration-report.json").write_bytes(result.stdout)
+    (data / "migration-report.json").write_bytes(output)
 
 
 def _journal(stage, operation, release, fresh):
@@ -235,7 +289,7 @@ def install(root: Path, progress: Callable[[str], None]) -> str:
         shutil.copytree(stage / "Rust/Prompts", data / "Prompts")
         with _snapshot(root, work) as snapshot:
             progress("History …")
-            _import_world(snapshot, engine, data)
+            _import_world(snapshot, engine, data, progress)
         if settings_before != _settings_fingerprint(root):
             raise RuntimeError("Settings changed during transfer")
         for directory in (data, saves):

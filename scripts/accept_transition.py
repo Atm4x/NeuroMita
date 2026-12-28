@@ -97,7 +97,10 @@ def install_worker(archive, root):
         python_extractors(stack)
         stack.enter_context(patch.dict(sys.modules, {"managers.settings_manager": settings}))
         stack.enter_context(patch.object(requests, "get", download))
-        operation = transition.install(root, lambda msg: None)
+        messages = []
+        operation = transition.install(root, messages.append)
+        require("History 0 0 0" in messages and messages[-1] == "History check",
+                "Packaged importer did not report progress")
     package = root / "TestTransition"
     require(not transition.available(root), "Duplicate transition available")
     report = json.loads((package / "UserData/migration-report.json").read_bytes())

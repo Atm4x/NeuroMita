@@ -50,7 +50,16 @@ def transition_progress(text, update):
     if match:
         update(int(match[2]), text)
         return
-    if text == "Settings …":
+    history = re.fullmatch(r"History (\d+) (\d+) (\d+)", text)
+    if history:
+        minutes, seconds = divmod(int(history[1]), 60)
+        label = _("Перенос истории…", "History…")
+        sessions = _("Сессий", "Sessions")
+        events = _("Событий", "Events")
+        text = f"{label} {minutes:02d}:{seconds:02d} · {sessions} {history[2]} · {events} {history[3]}"
+    elif text == "History check":
+        text = _("Проверка истории…", "Checking history…")
+    elif text == "Settings …":
         text = _("Перенос настроек…", "Settings…")
     elif text == "History …":
         text = _("Перенос истории…", "History…")

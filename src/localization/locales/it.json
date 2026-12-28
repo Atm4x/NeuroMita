@@ -1,4 +1,7 @@
 {
+  "Сессий": "Sessioni",
+  "Событий": "Eventi",
+  "Проверка истории…": "Verifica della cronologia…",
   "Переход на Rust": "Passa a Rust",
   "Не удалось перейти на Rust.": "Passaggio a Rust non riuscito.",
   "Попробовать Rust": "Prova Rust",

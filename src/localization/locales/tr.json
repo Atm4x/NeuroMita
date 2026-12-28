@@ -1,4 +1,7 @@
 {
+  "Сессий": "Oturumlar",
+  "Событий": "Olaylar",
+  "Проверка истории…": "Geçmiş kontrol ediliyor…",
   "Переход на Rust": "Rust’a geç",
   "Не удалось перейти на Rust.": "Rust’a geçilemedi.",
   "Попробовать Rust": "Rust’ı dene",

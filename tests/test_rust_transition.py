@@ -6,6 +6,7 @@ import os
 import shutil
 import sqlite3
 import sys
+import subprocess
 import tempfile
 import unittest
 from contextlib import ExitStack, closing
@@ -70,8 +71,43 @@ class TestTransition(unittest.TestCase):
             (rust / "neuromita.exe").write_bytes(b"fixture")
         release["package_sha256"] = transition.package_digest(stage)
 
+    def test_busy_import_outlives_ten_minutes(self):
+        messages = []
+        timeout = subprocess.TimeoutExpired("engine", 5)
+        with patch.object(transition.subprocess, "Popen") as start, \
+                patch.object(transition, "_import_activity", side_effect=[1, 2, 3, 4]), \
+                patch.object(transition.time, "monotonic", side_effect=[0, 5, 600, 1250]):
+            child = start.return_value.__enter__.return_value
+            child.communicate.side_effect = [timeout, timeout, timeout, (b"{}", None)]
+            child.returncode = 0
+            result = transition._run_import(["engine"], self.root, 6, 19451, messages.append)
+            self.assertEqual(result, b"{}")
+            child.kill.assert_not_called()
+            self.assertEqual(messages[-1], "History 1250 6 19451")
+
+    def test_stalled_import_reaped(self):
+        with patch.object(transition.subprocess, "Popen") as start, \
+                patch.object(transition, "_import_activity", return_value=(0, [])), \
+                patch.object(transition.time, "monotonic", side_effect=[0, 601]):
+            child = start.return_value.__enter__.return_value
+            child.poll.return_value = None
+            child.communicate.side_effect = [subprocess.TimeoutExpired("engine", 5), (b"", None)]
+            with self.assertRaises(TimeoutError):
+                transition._run_import(["engine"], self.root, 6, 19451, print)
+            child.kill.assert_called_once()
+            self.assertEqual(child.communicate.call_count, 2)
+
+    def test_progress_does_not_consume_report(self):
+        script = "import time; time.sleep(0.3); print('ok')"
+        messages = []
+        with patch.object(transition, "_HISTORY_POLL_SECONDS", 0.05):
+            output = transition._run_import([sys.executable, "-I", "-c", script],
+                                            self.root, 2, 17, messages.append)
+        self.assertEqual(output.strip(), b"ok")
+        self.assertGreater(len(messages), 1)
+
     def test_settings_change_aborts(self):
-        def changed(snapshot, engine, data):
+        def changed(snapshot, engine, data, progress):
             (self.root / "Settings/settings.json").write_text('{"UPDATE_CONTOUR":"test"}')
 
         with patch.object(transition, "_import_world", side_effect=changed):

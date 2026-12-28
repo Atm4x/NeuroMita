@@ -1,4 +1,7 @@
 {
+  "Сессий": "Sessies",
+  "Событий": "Gebeurtenissen",
+  "Проверка истории…": "Geschiedenis controleren…",
   "Переход на Rust": "Overstappen op Rust",
   "Не удалось перейти на Rust.": "Overstappen op Rust is mislukt.",
   "Попробовать Rust": "Rust proberen",

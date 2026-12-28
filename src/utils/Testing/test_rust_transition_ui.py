@@ -47,6 +47,15 @@ def test_progress(panel):
         assert update.call_args.args[1]
 
 
+def test_history_progress_reports_elapsed_and_volume(panel):
+    update = Mock()
+    panel.ui.transition_progress("History 735 6 19451", update)
+    percent, text = update.call_args.args
+    assert percent is None and "12:15" in text and "19451" in text and "6" in text
+    panel.ui.transition_progress("History check", update)
+    assert update.call_args.args[1] != text
+
+
 def test_visibility_and_consent(panel):
     assert panel.create("release") is None
     panel.api.available.assert_not_called()
