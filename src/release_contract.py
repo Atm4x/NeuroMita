@@ -4,6 +4,7 @@ from core.error_utils import format_exception
 from dataclasses import dataclass, field
 import io
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -19,6 +20,7 @@ SUPPORTED_ARCHIVE_EXTS = (".zip", ".7z")
 PYTHON_FULL_KIND = "python_full"
 PYTHON_PATCH_KIND = "python_patch"
 UNITY_KIND = "unity"
+RUST_KIND = "rust"
 
 PYTHON_FULL_REQUIRED_FILES = (
     "NeuroMita.pyz",
@@ -102,8 +104,15 @@ def _normalize_archive_members(names: Iterable[str]) -> list[str]:
     return cleaned
 
 
+def _archive_format(path: Path) -> str:
+    with path.open("rb") as stream:
+        if stream.read(6) == b"7z\xbc\xaf\x27\x1c":
+            return ".7z"
+    return path.suffix.lower()
+
+
 def _list_archive_files(path: Path) -> list[str]:
-    suffix = path.suffix.lower()
+    suffix = _archive_format(path)
     if suffix == ".zip":
         with zipfile.ZipFile(path) as zf:
             return _normalize_archive_members(info.filename for info in zf.infolist())
@@ -112,14 +121,14 @@ def _list_archive_files(path: Path) -> list[str]:
             import py7zr  # type: ignore
         except Exception as exc:
             raise RuntimeError("py7zr is not installed; cannot inspect .7z archives") from exc
-        with py7zr.SevenZipFile(path, mode="r") as zf:
+        with py7zr.SevenZipFile(path, mode="r", password=os.getenv("NEUROMITA_ARCHIVE_PASSWORD")) as zf:
             return _normalize_archive_members(zf.getnames())
     raise ValueError(f"Unsupported archive type: {path.suffix}")
 
 
 def _archive_member_bytes(path: Path, normalized_name: str) -> bytes:
     target = str(normalized_name).replace("\\", "/").strip("/")
-    suffix = path.suffix.lower()
+    suffix = _archive_format(path)
     if suffix == ".zip":
         with zipfile.ZipFile(path) as archive:
             names = [info.filename for info in archive.infolist() if not info.is_dir()]
@@ -137,7 +146,7 @@ def _archive_member_bytes(path: Path, normalized_name: str) -> bytes:
             import py7zr  # type: ignore
         except Exception as exc:
             raise RuntimeError("py7zr is not installed; cannot inspect .7z archives") from exc
-        with py7zr.SevenZipFile(path, mode="r") as archive:
+        with py7zr.SevenZipFile(path, mode="r", password=os.getenv("NEUROMITA_ARCHIVE_PASSWORD")) as archive:
             names = [str(name) for name in archive.getnames()]
             exact = [name for name in names if name.replace("\\", "/").strip("/") == target]
             matches = exact or [
@@ -181,6 +190,10 @@ def classify_asset_name(name: str, tag: str) -> str:
         return PYTHON_PATCH_KIND
     if re.fullmatch(rf"UnityBuild-{escaped_tag}\.(zip|7z)", name, flags=re.IGNORECASE):
         return UNITY_KIND
+    if re.fullmatch(rf"RustBuild-{escaped_tag}\.zip", name, flags=re.IGNORECASE):
+        return RUST_KIND
+    if "rustbuild" in lowered:
+        return "rust_invalid"
     if "pythonbuild" in lowered:
         return "python_invalid"
     if "unitybuild" in lowered:
@@ -204,6 +217,7 @@ def validate_release_assets(tag: str, asset_names: Iterable[str]) -> ReleaseVali
     python_fulls: list[str] = []
     python_patches: list[str] = []
     unity_assets: list[str] = []
+    rust_assets: list[str] = []
 
     for asset_name in asset_names:
         kind = classify_asset_name(str(asset_name or ""), tag)
@@ -213,6 +227,10 @@ def validate_release_assets(tag: str, asset_names: Iterable[str]) -> ReleaseVali
             python_patches.append(str(asset_name))
         elif kind == UNITY_KIND:
             unity_assets.append(str(asset_name))
+        elif kind == RUST_KIND:
+            rust_assets.append(str(asset_name))
+        elif kind == "rust_invalid":
+            result.add_error(f"Expected RustBuild-{tag}.zip, got {asset_name}")
         elif kind == "python_invalid":
             result.add_error(
                 f"Asset '{asset_name}' looks like a Python build but does not match "
@@ -224,6 +242,8 @@ def validate_release_assets(tag: str, asset_names: Iterable[str]) -> ReleaseVali
                 f"'UnityBuild-{tag}.zip/.7z'."
             )
 
+    if rust_assets and (len(rust_assets) != 1 or not unity_assets or not python_fulls):
+        result.add_error("A Rust transition requires one Rust, full Python and Unity build.")
     if not python_fulls and not python_patches:
         result.add_error("Release must contain at least one Python build asset for launcher updates.")
     if len(python_fulls) > 1:
@@ -243,7 +263,11 @@ def validate_release_assets(tag: str, asset_names: Iterable[str]) -> ReleaseVali
 
 def validate_archive_contract(path: Path, kind: str) -> AssetValidationResult:
     result = AssetValidationResult(name=path.name, kind=kind)
-    files = _list_archive_files(path)
+    try:
+        files = _list_archive_files(path)
+    except Exception as exc:
+        result.add_error(f"Cannot inspect archive ({type(exc).__name__}). Check format and archive password.")
+        return result
     result.inspected_files = len(files)
 
     if not files:
@@ -284,6 +308,13 @@ def validate_archive_contract(path: Path, kind: str) -> AssetValidationResult:
             )
         if "NeuroMita.pyz" in file_set:
             _validate_embedded_zipapp(path, result)
+    elif kind == RUST_KIND:
+        for required in ("neuromita.exe", "stage_python_profile.exe"):
+            if required not in file_set:
+                result.add_error(f"Missing Rust executable: {required}")
+        for prefix in ("Prompts/", "licenses/"):
+            if not any(name.startswith(prefix) for name in files):
+                result.add_error(f"Missing Rust resources: {prefix}")
     elif kind == UNITY_KIND:
         if not any(name.lower().endswith(".exe") for name in files):
             result.add_error("Unity archive does not contain any .exe file.")
@@ -306,7 +337,7 @@ def validate_local_release(tag: str, asset_paths: Iterable[Path]) -> ReleaseVali
             result.assets.append(asset_result)
             continue
 
-        if kind in (PYTHON_FULL_KIND, PYTHON_PATCH_KIND, UNITY_KIND):
+        if kind in (PYTHON_FULL_KIND, PYTHON_PATCH_KIND, UNITY_KIND, RUST_KIND):
             asset_result = validate_archive_contract(path, kind)
         elif kind == "python_invalid":
             asset_result.add_error(

@@ -124,7 +124,7 @@ static int apply_pending_zipapp(const wchar_t *launcher_dir) {
     return 1;
 }
 
-static int collect_wait_pids(int argc, wchar_t **argv, DWORD *pids, size_t capacity, size_t *count) {
+static int parse_arguments(wchar_t *request, size_t request_size, int argc, wchar_t **argv, DWORD *pids, size_t capacity, size_t *count) {
     int index;
     *count = 0;
 
@@ -132,6 +132,17 @@ static int collect_wait_pids(int argc, wchar_t **argv, DWORD *pids, size_t capac
         wchar_t *end = NULL;
         unsigned long value;
 
+        if (wcscmp(argv[index], L"--test-transition") == 0 ||
+            wcscmp(argv[index], L"--restore-python") == 0) {
+            const wchar_t *flag = argv[index];
+            if (*request || ++index >= argc || wcslen(argv[index]) != 32 ||
+                wcsspn(argv[index], L"0123456789abcdef") != 32 ||
+                _snwprintf_s(request, request_size, _TRUNCATE, L"%ls %ls", flag, argv[index]) < 0) {
+                fputws(L"ERROR: Некорректная команда перехода.\n", stderr);
+                return 0;
+            }
+            continue;
+        }
         if (wcscmp(argv[index], L"--wait-pid") != 0) {
             fwprintf(stderr, L"ERROR: Неизвестный аргумент Launcher.exe: %ls\n", argv[index]);
             return 0;
@@ -164,6 +175,7 @@ int wmain(int argc, wchar_t **argv) {
     UINT system_dir_length;
     STARTUPINFOW startup_info;
     PROCESS_INFORMATION process_info;
+    wchar_t request[64] = {0};
     DWORD wait_pids[8];
     HANDLE wait_handles[8];
     size_t wait_pid_count = 0;
@@ -175,11 +187,17 @@ int wmain(int argc, wchar_t **argv) {
 
     configure_console();
 
-    if (!collect_wait_pids(argc, argv, wait_pids, ARRAYSIZE(wait_pids), &wait_pid_count)) {
+    if (!parse_arguments(request, ARRAYSIZE(request), argc, argv,
+                         wait_pids, ARRAYSIZE(wait_pids), &wait_pid_count)) {
         wait_for_key();
         return 1;
     }
 
+    /* run.bat does not forward arguments. Keep the request out of cmd.exe syntax. */
+    if (!SetEnvironmentVariableW(L"NEUROMITA_LAUNCH_REQUEST", *request ? request : NULL)
+            && (*request || GetLastError() != ERROR_ENVVAR_NOT_FOUND)) {
+        return fail(L"ERROR: Не удалось передать команду запуска.");
+    }
     ZeroMemory(wait_handles, sizeof(wait_handles));
 
     launcher_path_length = GetModuleFileNameW(NULL, launcher_dir, ARRAYSIZE(launcher_dir));

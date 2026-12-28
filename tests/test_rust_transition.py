@@ -1,0 +1,158 @@
+"""Cross-process migration checks. Set NM_RUST_DIR to a built Windows Rust directory."""
+
+import importlib.util
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import tempfile
+import unittest
+from contextlib import ExitStack, closing
+from pathlib import Path
+from unittest.mock import patch
+
+PROJECT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT / "src"))
+import rust_transition as transition
+
+
+def world(path):
+    path.parent.mkdir()
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+        CREATE TABLE history(id INTEGER PRIMARY KEY,character_id,message_id,role,content,
+            is_active,is_deleted,meta_data,timestamp DEFAULT '2026-10-15 09:00:00+03:00');
+        CREATE TABLE memories(id INTEGER PRIMARY KEY,character_id,eternal_id,content,
+            priority DEFAULT 'Normal',type DEFAULT 'fact',date_created DEFAULT '15.10.2026 09:00:00',
+            is_deleted DEFAULT 0);
+        CREATE TABLE variables(character_id,key,value);
+        """)
+        for owner in ("Crazy", "Kind"):
+            for i in range(501):
+                mid = str(i) if i < 200 else f"{owner}:{i}"
+                db.execute("INSERT INTO history(character_id,message_id,role,content,is_active,is_deleted)"
+                           " VALUES(?,?,?,?,?,?)", (owner, mid, "user" if i < 340 else "assistant",
+                                                     "Привет " + mid, i % 2, int(i >= 480)))
+            for i in range(3):
+                db.execute("INSERT INTO memories(character_id,eternal_id,content,is_deleted)"
+                           " VALUES(?,?,?,?)", (owner, i + 1, f"{owner} {i}", int(i == 2)))
+            db.execute("INSERT INTO variables VALUES(?,?,?)", (owner, "note", json.dumps(owner)))
+
+
+class TestTransition(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "Тест #1"
+        settings = self.root / "Settings"
+        settings.mkdir(parents=True)
+        (settings / "distribution.json").write_text(json.dumps({
+            "schema": 1, "source_repo": "Atm4x/NeuroMita", "contour": "test"}))
+        self.source = self.root / "Histories/world.db"
+        self.package = self.root / "TestTransition"
+        self.release = {"disk_bytes": 1}
+        stack.enter_context(patch.object(transition, "_RELEASE", self.release))
+        stack.enter_context(patch.object(transition, "_unpack", self.unpack))
+        stack.enter_context(patch.dict(os.environ, {"NEUROMITA_HISTORIES_DIR": str(self.source.parent)}))
+
+    def unpack(self, release, work, stage, progress):
+        rust = stage / "Rust"
+        (rust / "Prompts").mkdir(parents=True)
+        (stage / "Unity").mkdir()
+        (stage / "Unity/NeuroMita.exe").write_bytes(b"fixture")
+        if "NM_RUST_DIR" in os.environ:
+            directory = Path(os.environ["NM_RUST_DIR"])
+            shutil.copyfile(directory / "neuromita.exe", rust / "neuromita.exe")
+            if (directory / "stage_python_profile.exe").exists():
+                shutil.copyfile(directory / "stage_python_profile.exe", rust / "stage_python_profile.exe")
+        else:
+            (rust / "neuromita.exe").write_bytes(b"fixture")
+        release["package_sha256"] = transition.package_digest(stage)
+
+    def test_settings_change_aborts(self):
+        def changed(snapshot, engine, data):
+            (self.root / "Settings/settings.json").write_text('{"UPDATE_CONTOUR":"test"}')
+
+        with patch.object(transition, "_import_world", side_effect=changed):
+            with self.assertRaisesRegex(RuntimeError, "Settings changed"):
+                transition.install(self.root, print)
+        self.assertFalse(self.package.exists())
+
+    def test_abort(self):
+        world(self.source)
+        original = self.source.read_bytes()
+        with patch.object(transition, "_import_world", side_effect=ValueError("rejected")):
+            with self.assertRaisesRegex(ValueError, "rejected"):
+                transition.install(self.root, print)
+        self.assertEqual(self.source.read_bytes(), original)
+        self.assertFalse(self.package.exists())
+        self.assertTrue(transition.available(self.root))
+
+    def test_busy(self):
+        world(self.source)
+        with self.assertRaisesRegex(RuntimeError, "History changed"):
+            with transition._snapshot(self.root, self.root):
+                with closing(sqlite3.connect(self.source)) as db, db:
+                    db.execute("DELETE FROM history")
+
+    def check_launcher(self):
+        operation = transition.install(self.root, print)
+        spec = importlib.util.spec_from_file_location("test_bootstrap", PROJECT / "scripts/run.py")
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        launcher.ROOT = self.root
+        launcher._TEST_PACKAGE_SHA256 = self.release["package_sha256"]
+        with ExitStack() as lifetime:
+            actual, command = launcher._select_test_command(lifetime, operation)
+        self.assertEqual(actual, operation)
+        self.assertEqual(Path(command[0]), self.package / "Rust/neuromita.exe")
+        self.assertFalse(transition.available(self.root))
+        return json.loads((self.package / "UserData/migration-report.json").read_bytes())
+
+    @unittest.skipUnless(os.getenv("NM_RUST_DIR"), "needs compiled Rust")
+    def test_fresh(self):
+        self.assertEqual(self.check_launcher()["events"], 0)
+
+    @unittest.skipUnless(os.getenv("NM_RUST_DIR"), "needs compiled Rust")
+    def test_sessions(self):
+        from infrastructure.timeline.sqlite import SQLiteTimelineRepository
+        from services.conversation_timeline import ConversationTimeline
+        from services.timeline_runtime import SessionTimelineRuntime
+
+        self.source.parent.mkdir()
+        repo = SQLiteTimelineRepository(self.source)
+        repo.create_session("past", "old")
+        repo.select("desktop", "old", expected=None)
+        runtime = SessionTimelineRuntime(repo, repo)
+        for label in ("past", "current"):
+            if label == "current":
+                runtime.start_session(session_id="world", branch_id="main")
+            ConversationTimeline(runtime).record_message(
+                {"message_id": "same", "content": label}, ["Kind"], actor_id="Kind")
+            checkpoint = runtime.timeline.checkpoint({"world": {}}, key="save")
+        runtime.restore(checkpoint.event_id)
+        repo.create_session("unused", "empty")
+        report = self.check_launcher()
+        self.assertEqual(report["sessions"], 3)
+        self.assertEqual(report["branches"], 4)
+        self.assertEqual(report["events"], 5)
+
+    @unittest.skipUnless(os.getenv("NM_RUST_DIR"), "needs compiled Rust")
+    def test_history(self):
+        world(self.source)
+        original = self.source.read_bytes()
+        (self.root / "Settings/settings.json").write_text('{"UPDATE_CONTOUR":"test"}')
+        report = self.check_launcher()
+        self.assertEqual(self.source.read_bytes(), original)
+        self.assertEqual(report["events"], 960)
+        self.assertEqual(report["disclosures"], 200)
+        owners = report["knowledge"]["owners"]
+        self.assertEqual(len(owners), 2)
+        for owner in owners.values():
+            self.assertEqual(owner["added_memories"], 3)
+            self.assertEqual(owner["added_variables"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

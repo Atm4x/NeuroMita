@@ -356,3 +356,101 @@ def test_telegram_draft_requires_reviewed_selection(staged):
     marker.write_bytes(b"e" * 64)
     with pytest.raises(ValueError, match="unapproved Telegram"):
         launcher._confirmed_test_command()
+
+
+@pytest.fixture
+def profile_trial(staged, monkeypatch):
+    from contextlib import closing
+
+    launcher, root = staged
+    (root / "UnitySaves/user_profile.json").unlink()
+    with closing(sqlite3.connect(root / "selection.sqlite3")) as db:
+        binding = json.loads(db.execute("SELECT binding FROM selection").fetchone()[0])
+        binding["scope"] = "profile"
+        binding["identity"]["world"] = {"mode": "profile"}
+        db.execute("UPDATE selection SET binding=?, phase='trial'", (json.dumps(binding),))
+        db.commit()
+    monkeypatch.setattr(sys, "argv", ["run.py"])
+    monkeypatch.delenv("NEUROMITA_LAUNCH_REQUEST", raising=False)
+    return launcher, root, binding
+
+
+@pytest.mark.parametrize("fresh", [True, False])
+@pytest.mark.parametrize("decision,phase", [("retry", "trial"), ("confirm", "confirmed"),
+                                            ("rollback", "rolled_back"), ("cancel", "trial")])
+def test_profile_trial(profile_trial, monkeypatch, fresh, decision, phase):
+    from contextlib import closing, ExitStack
+
+    launcher, root, binding = profile_trial
+    operation = "a" * 32
+    with closing(sqlite3.connect(root / "selection.sqlite3")) as db:
+        if fresh:
+            (root.parent / "Settings/settings.json").unlink()
+            binding["identity"]["fresh"] = True
+            db.execute("UPDATE selection SET binding=?", (json.dumps(binding),))
+            db.commit()
+        calls = []
+
+        def run(command, *, cwd, env):
+            assert "NEUROMITA_LAUNCH_REQUEST" not in env
+            assert env["NEUROMITA_TEST_OPERATION"] == operation
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0)
+
+        monkeypatch.setattr(launcher.subprocess, "run", run)
+        monkeypatch.setenv("NEUROMITA_LAUNCH_REQUEST", "--test-transition " + operation)
+        with pytest.raises(SystemExit) as exc:
+            launcher.main()
+        assert exc.value.code == 0 and len(calls) == 1
+        (root.parent / "requirements.txt").touch()
+        with zipfile.ZipFile(root.parent / "NeuroMita.pyz", "w") as archive:
+            archive.writestr("__main__.py", "")
+        monkeypatch.setattr(launcher, "_ask_trial_action", lambda status: {"profile": decision}[status])
+        with ExitStack() as lifetime:
+            if decision == "cancel":
+                with pytest.raises(SystemExit, match="0"):
+                    launcher._select_test_command(lifetime, interactive=True)
+            else:
+                selected = launcher._select_test_command(lifetime, interactive=True)
+                assert selected == (None if decision == "rollback" else (operation, calls[0]))
+        assert db.execute("SELECT phase FROM selection").fetchone() == (phase,)
+
+
+@pytest.mark.parametrize("case", ["missing", "contour", "distribution", "world", "actor", "timeline"])
+def test_profile_rejects_invalid_input(profile_trial, case):
+    from contextlib import closing, ExitStack
+
+    launcher, root, binding = profile_trial
+    settings = root.parent / "Settings"
+    binding["identity"]["fresh"] = case != "missing"
+    (settings / "settings.json").unlink()
+    if case == "contour":
+        (settings / "settings.json").write_text('{"UPDATE_CONTOUR":"release"}')
+    if case == "distribution":
+        (settings / "distribution.json").write_text("{}")
+    if case == "world":
+        binding["identity"]["world"]["actor"] = "kind"
+    if case == "actor":
+        (root / "UnitySaves/trial-actor.txt").write_text("kind")
+    if case == "timeline":
+        (root / "UserData/timeline.sqlite3").unlink()
+    with closing(sqlite3.connect(root / "selection.sqlite3")) as db:
+        db.execute("UPDATE selection SET binding=?", (json.dumps(binding),))
+        db.commit()
+    with ExitStack() as lifetime, pytest.raises((ValueError, FileNotFoundError)):
+        launcher._select_test_command(lifetime, "a" * 32)
+
+
+@pytest.mark.parametrize("flag", ["--restore-python", "--test-transition"])
+def test_launcher_request_bridge(profile_trial, monkeypatch, flag):
+    launcher, root, _ = profile_trial
+    operation = "a" * 32
+    monkeypatch.setenv("NEUROMITA_LAUNCH_REQUEST", flag + " " + operation)
+
+    def capture(lifetime, trial, *, restore):
+        assert (trial, restore) == ((None, operation) if flag == "--restore-python" else (operation, None))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(launcher, "_launch_selected_test_pair", capture)
+    with pytest.raises(SystemExit, match="0"):
+        launcher.main()

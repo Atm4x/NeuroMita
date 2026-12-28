@@ -164,6 +164,11 @@ class GuiStartupOrderTests(unittest.TestCase):
                     self.settings = {"LANGUAGE": "RU"}
 
             class MainWindow:
+                pending_rust_transition = SimpleNamespace(launch=lambda: events.append("launch"))
+
+                def deleteLater(self):
+                    events.append("window_deleted")
+
                 def __init__(self, settings):
                     self.settings = settings
                     events.append("window_created")
@@ -212,6 +217,9 @@ class GuiStartupOrderTests(unittest.TestCase):
                     scheduled_callbacks.append(callback)
 
             class GuiBackendLoader:
+                def deleteLater(self):
+                    events.append("loader_deleted")
+
                 def __init__(
                     self,
                     *,
@@ -266,7 +274,11 @@ class GuiStartupOrderTests(unittest.TestCase):
             }
             pyqt = fake_module("PyQt6")
             pyqt.__path__ = []
-            qt_core = fake_module("PyQt6.QtCore", QTimer=QTimer)
+            qt_core = fake_module(
+                "PyQt6.QtCore", QTimer=QTimer,
+                QCoreApplication=SimpleNamespace(sendPostedEvents=lambda *_: events.append("finalized")),
+                QEvent=SimpleNamespace(Type=SimpleNamespace(DeferredDelete=1)),
+            )
             pyqt.QtCore = qt_core
 
             fake_modules = {
@@ -351,6 +363,7 @@ class GuiStartupOrderTests(unittest.TestCase):
                 result = module._run_gui(runtime, "full")
 
             self.assertEqual(result, 0)
+            self.assertEqual(events[-4:], ["window_deleted", "loader_deleted", "finalized", "launch"])
             self.assertIsNotNone(created_settings_controller)
             self.assertLess(events.index("window_shown"), events.index("backend_created"))
             self.assertLess(events.index("first_paint"), events.index("backend_created"))

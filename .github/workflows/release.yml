@@ -12,7 +12,57 @@ permissions:
   contents: write
 
 jobs:
+  mode:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      transition: ${{ steps.plan.outputs.transition }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        run: |
+          if [[ -f transition-release.json || -f scripts/transition_release.py ]]; then
+            echo "transition=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "transition=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  transition:
+    needs: mode
+    if: needs.mode.outputs.transition == 'true' && github.repository == 'Atm4x/NeuroMita'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-manifest-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      # Keep publication on GITHUB_TOKEN so it does not dispatch the Discord workflow.
+      - name: Verify the staged triplet and publish together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/transition_release.py publish-ci
+      - name: Refresh the catalog explicitly
+        id: catalog
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python scripts/build_release_manifest.py --output releases-manifest.json
+      - name: Attach catalog to this release only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STABLE: ${{ steps.catalog.outputs.stable_tag }}
+        run: |
+          test "$STABLE" = "$(python -c 'import json; print(json.load(open("transition-release.json"))["tag"])')"
+          gh release upload "$STABLE" releases-manifest.json --repo "$GITHUB_REPOSITORY" --clobber
+
   build:
+    needs: mode
+    if: needs.mode.outputs.transition == 'false'
     runs-on: windows-latest
     concurrency:
       group: release-manifest-${{ github.repository }}
@@ -77,10 +127,8 @@ jobs:
           --exclude-tag "v${{ steps.ver.outputs.version }}"
           --target libs
         env:
-          # TEMPORARY TEST-ONLY HARDCODE: move this value into repo secret TESTER_CODE
-          # as soon as repository settings access is available again.
           GH_TOKEN: ${{ github.token }}
-          BOOTSTRAP_TESTER_CODE: '23'
+          BOOTSTRAP_TESTER_CODE: ${{ secrets.TESTER_CODE }}
           PYTHONUTF8: '1'
         # Берётся последний доступный full runtime со строго меньшей версией тега.
         # Архивы старых релизов могут быть зашифрованы, поэтому CI передаёт TESTER_CODE.

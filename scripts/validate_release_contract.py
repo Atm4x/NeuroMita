@@ -14,6 +14,7 @@ from release_contract import (  # noqa: E402
     PYTHON_FULL_KIND,
     PYTHON_PATCH_KIND,
     UNITY_KIND,
+    RUST_KIND,
     classify_asset_name,
     download_asset,
     explain_release_fallbacks,
@@ -123,7 +124,7 @@ def _validate_remote_release(
         for asset in current_assets:
             asset_name = str(asset.get("name") or "")
             kind = classify_asset_name(asset_name, tag)
-            if kind not in (PYTHON_FULL_KIND, PYTHON_PATCH_KIND, UNITY_KIND):
+            if kind not in (PYTHON_FULL_KIND, PYTHON_PATCH_KIND, UNITY_KIND, RUST_KIND):
                 continue
 
             url = str(asset.get("browser_download_url") or "")

@@ -144,7 +144,7 @@ def rebuild_native_launcher() -> None:
 # Части пути, исключаемые из pyz
 EXCLUDED_PARTS = {
     "include", "Prompts", "PromptsCatalogue", "ReadmeFiles",
-    "MitaAiC#", "archive", "__pycache__", "Testing",
+    "MitaAiC#", "archive", "__pycache__", "Testing", "Histories", "Settings", "TestTransition",
 }
 
 

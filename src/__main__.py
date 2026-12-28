@@ -294,7 +294,10 @@ def _run_gui(runtime, startup_mode: str) -> int:
     logger.info("Запускаю app.exec()...")
     result = int(app.exec())
     backend_loader.request_shutdown()
-    if not backend_loader.wait(timeout=5.0):
+    transition = getattr(main_window, "pending_rust_transition", None)
+    shutdown_failed = getattr(main_window, "transition_shutdown_failed", False)
+    shutdown_ok = backend_loader.wait(timeout=5.0)
+    if not shutdown_ok:
         logger.warning("GUI backend startup thread did not stop within 5 seconds")
     try:
         from PyQt6.QtCore import QCoreApplication, QEvent
@@ -304,7 +307,23 @@ def _run_gui(runtime, startup_mode: str) -> int:
         backend_loader.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     except Exception as exc:
+        shutdown_ok = False
         logger.error(f"Failed to finalize GUI objects: {format_exception(exc)}", exc_info=True)
+    if transition is not None:
+        if result != 0 or not shutdown_ok or shutdown_failed:
+            from controllers.gui.rust_transition_ui import show_error
+            from utils import getTranslationVariant as _
+
+            show_error(None, _("Ошибка завершения Python.", "Python shutdown failed."))
+            return 1
+        try:
+            transition.launch()
+        except Exception as exc:
+            from controllers.gui.rust_transition_ui import show_error
+
+            logger.exception("Rust Launcher handoff failed")
+            show_error(None, exc)
+            return 1
     if result < 0:
         logger.critical(
             "Qt event loop terminated with an invalid negative exit code: %d",

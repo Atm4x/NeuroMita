@@ -867,6 +867,8 @@ def _confirmed_test_command() -> tuple[str, list[str]] | None:
 
 
 def _trial_status(saves: Path, world: dict, operation: str) -> str:
+    if world == {"mode": "profile"}:
+        return "profile"
     fields = {"branch_id", "session_id", "snapshot_id", "sha256", "actor", "scene", "mode"}
     if set(world) != fields or not all(isinstance(v, str) and v for v in world.values()):
         raise ValueError("incomplete trial identity")
@@ -888,6 +890,16 @@ def _trial_status(saves: Path, world: dict, operation: str) -> str:
 def _ask_trial_action(status: str) -> str:
     from ctypes import windll
 
+    if status == "profile":
+        message = ("Запускать Rust по умолчанию?\n\nДа — подтвердить переход."
+                   "\nНет — вернуться к Python. Обе копии сохранятся."
+                   "\nОтмена — выбрать повторный пробный запуск или выйти.")
+        title = "NeuroMita · Тестовый переход"
+        result = windll.user32.MessageBoxW(None, message, title, 0x223)
+        if result == 2:
+            repeat = windll.user32.MessageBoxW(None, "Повторить пробный запуск Rust?", title, 0x124)
+            return "retry" if repeat == 6 else "cancel"
+        return {6: "confirm", 7: "rollback"}.get(result, "cancel")
     if status == "mismatch":
         message = ("Не удалось подтвердить, что игра открыла нужное сохранение.\n\n"
                    "Вернуться к Python? Обе копии останутся на диске.")
@@ -910,9 +922,9 @@ def _resolve_trial(db, saves: Path, world: dict, operation: str) -> str:
         raise SystemExit(0)
     if status != _trial_status(saves, world, operation):
         raise ValueError("trial changed during decision")
-    if action == "retry" and status == "interrupted":
+    if action == "retry" and status in ("interrupted", "profile"):
         return action
-    if action != "rollback" and not (action == "confirm" and status == "loaded"):
+    if action != "rollback" and not (action == "confirm" and status in ("loaded", "profile")):
         raise ValueError("invalid trial decision")
     if action == "rollback":
         _validate_original_python()
@@ -997,15 +1009,24 @@ def _select_test_command(lifetime: ExitStack, trial: str | None = None, *,
         raise ValueError("unresolved trial")
     settings = _transition_path(ROOT, "Settings", directory=True)
     marker = json.loads(_transition_path(settings, "distribution.json").read_bytes())
-    profile = json.loads(_transition_path(settings, "settings.json").read_bytes())
     if (marker.get("schema") != 1 or marker.get("source_repo") != "Atm4x/NeuroMita"
-            or marker.get("contour") != "test" or profile.get("UPDATE_CONTOUR") != "test"):
+            or marker.get("contour") != "test"):
         raise ValueError("not a test installation")
     record = json.loads(binding)
     identity = record["identity"]
-    if (record["schema"] != 1 or record["scope"] != "hardcore" or identity["world"]["mode"] != "hardcore"
-            or identity.get("package_sha256") != _TEST_PACKAGE_SHA256):
+    is_profile = record["scope"] == "profile"
+    if (record["schema"] != 1 or identity.get("package_sha256") != _TEST_PACKAGE_SHA256
+            or not (is_profile and identity["world"] == {"mode": "profile"}
+                    or record["scope"] == "hardcore" and identity["world"]["mode"] == "hardcore")):
         raise ValueError("wrong launch pair")
+    try:
+        settings_file = _transition_path(settings, "settings.json")
+    except FileNotFoundError:
+        if not is_profile or identity.get("fresh") is not True:
+            raise
+    else:
+        if json.loads(settings_file.read_bytes()).get("UPDATE_CONTOUR") != "test":
+            raise ValueError("not a test profile")
     data = _transition_path(folder, "UserData", directory=True)
     saves = _transition_path(folder, "UnitySaves", directory=True)
     for root in (data, saves):
@@ -1013,7 +1034,11 @@ def _select_test_command(lifetime: ExitStack, trial: str | None = None, *,
             raise ValueError("wrong progress root")
     if restore is None:
         _transition_path(data, "timeline.sqlite3")
-        _transition_path(saves, "user_profile.json")
+        if is_profile:
+            if any(os.path.lexists(saves / name) for name in ("trial-actor.txt", "loaded-world.json")):
+                raise ValueError("unexpected world trial")
+        else:
+            _transition_path(saves, "user_profile.json")
         if os.path.lexists(data / "telegram-source.sha256"):
             marker = _transition_path(data, "telegram-source.sha256")
             expected = identity.get("telegram_source_sha256")
@@ -1021,7 +1046,7 @@ def _select_test_command(lifetime: ExitStack, trial: str | None = None, *,
                     or not re.fullmatch("[a-f0-9]{64}", expected) or marker.stat().st_size != 64
                     or marker.read_bytes() != expected.encode("ascii")):
                 raise ValueError("unapproved Telegram source")
-    if trial is not None:
+    if trial is not None and not is_profile:
         actor = _transition_path(saves, "trial-actor.txt").read_text(encoding="utf-8")
         if not actor or actor != identity["world"]["actor"] or os.path.lexists(saves / "loaded-world.json"):
             raise ValueError("invalid or already answered trial")
@@ -1089,13 +1114,20 @@ def _launch_selected_test_pair(lifetime: ExitStack, trial: str | None = None, *,
 
 def main() -> None:
     trial = restore = None
-    if sys.argv[1:2] in (["--test-transition"], ["--restore-python"]):
-        if len(sys.argv) != 3 or not re.fullmatch("[a-f0-9]{32}", sys.argv[2]):
-            raise SystemExit(2)
-        if sys.argv[1] == "--restore-python":
-            restore = sys.argv[2]
+    request = os.environ.pop("NEUROMITA_LAUNCH_REQUEST", None)
+    args = sys.argv[1:]
+    if request is not None:
+        if args:
+            raise SystemExit(1)
+        args = request.split(" ")
+    if request is not None or args[:1] in (["--test-transition"], ["--restore-python"]):
+        if (len(args) != 2 or args[0] not in ("--test-transition", "--restore-python")
+                or not re.fullmatch("[a-f0-9]{32}", args[1])):
+            raise SystemExit(1)
+        if args[0] == "--restore-python":
+            restore = args[1]
         else:
-            trial = sys.argv[2]
+            trial = args[1]
     with ExitStack() as lifetime:
         _launch_selected_test_pair(lifetime, trial, restore=restore)
         _launch_python()

@@ -144,6 +144,8 @@ def setup_updates_settings_controls(
     def _set_buttons_enabled(enabled: bool):
         _dispatch.schedule(lambda: btn_check.setEnabled(enabled))
         _dispatch.schedule(lambda: btn_install.setEnabled(enabled))
+        if btn_rust is not None:
+            _dispatch.schedule(lambda: btn_rust.setEnabled(enabled))
 
     def _render_update_info(py_info: dict | None, unity_info: dict | None):
         chunks: list[str] = []
@@ -762,6 +764,20 @@ def setup_updates_settings_controls(
     buttons_layout.addStretch()
     parent.addWidget(buttons_row)
 
+    from controllers.gui.rust_transition_ui import create_transition_button, transition_progress
+
+    def clear_transition_progress():
+        _hide_progress()
+        status_lbl.clear()
+
+    btn_rust = create_transition_button(
+        target.contour, _has_pending_python_restart, _set_buttons_enabled,
+        lambda text: transition_progress(text, _update_progress), clear_transition_progress,
+    )
+    if btn_rust is not None:
+        btn_rust.setStyleSheet(btn_install.styleSheet())
+        parent.addWidget(btn_rust)
+
     # Progress + status (под кнопками)
     progress_bar = QProgressBar()
     progress_bar.setRange(0, 100)
@@ -774,6 +790,7 @@ def setup_updates_settings_controls(
     parent.addWidget(progress_bar)
 
     status_lbl = QLabel("")
+    status_lbl.setTextFormat(Qt.TextFormat.PlainText)
     status_lbl.setWordWrap(True)
     status_lbl.setStyleSheet("QLabel { color: #bca9bb; font-size: 11px; padding: 2px 0; }")
     parent.addWidget(status_lbl)

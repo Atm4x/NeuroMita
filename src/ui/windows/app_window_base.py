@@ -1384,6 +1384,7 @@ class AppWindowBase(QMainWindow):
         try:
             self._shell_actions.close_application()
         except Exception as exc:
+            self.transition_shutdown_failed = True
             logger.error(
                 f"Ошибка при закрытии приложения: {format_exception(exc)}",
                 exc_info=True,
@@ -1392,7 +1393,8 @@ class AppWindowBase(QMainWindow):
         try:
             self._window_actions.close()
         except Exception:
-            pass
+            self.transition_shutdown_failed = True
+            logger.exception("Window shutdown failed")
 
         self._close_finalizing = True
         logger.info("Отложенное завершение выполнено; закрываем главное окно")
