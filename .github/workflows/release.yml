@@ -62,6 +62,11 @@ jobs:
           test "$STABLE" = "$(python -c 'import json; print(json.load(open("transition-release.json"))["tag"])')"
           gh release upload "$STABLE" releases-manifest.json --repo "$GITHUB_REPOSITORY" --clobber
 
+      - name: Retire previous Python only after verifying the published catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/transition_release.py finalize-ci
+
   build:
     needs: mode
     if: needs.mode.outputs.transition == 'false'

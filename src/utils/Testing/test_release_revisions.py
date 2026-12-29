@@ -151,7 +151,12 @@ def test_workflows_serialize_publication_and_preserve_the_full_build_path():
     manifest = yaml.load((ROOT / ".github/workflows/release-manifest.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     job = workflow["jobs"]["build"]
     assert job["concurrency"]["group"] == manifest["concurrency"]["group"]
-    assert list(workflow["jobs"]) == ["build"]
+    assert set(workflow["jobs"]) == {"mode", "transition", "build"}
+    transition = workflow["jobs"]["transition"]
+    assert transition["concurrency"] == job["concurrency"]
+    assert "transition == 'true'" in transition["if"] and "transition == 'false'" in job["if"]
+    actions = "\n".join(step.get("run", "") for step in transition["steps"])
+    assert actions.index("publish-ci") < actions.index("gh release upload") < actions.index("finalize-ci")
     assert workflow["on"]["push"]["branches"] == ["releases"]
     steps = {step["name"]: step for step in job["steps"]}
     assert "publication_mode == 'release'" in steps["Create GitHub Release"]["if"]

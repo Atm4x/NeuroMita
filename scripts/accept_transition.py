@@ -134,6 +134,9 @@ def accept(folder, previous, previous_sha256):
     password = os.environ.pop("NEUROMITA_ARCHIVE_PASSWORD")
     require(password and len(password.splitlines()) == 1, "Invalid archive password")
     delivery.local(folder)
+    if "revision" in delivery.config():
+        from accept_python_revision import accept as accept_revision
+        accept_revision(folder, previous, previous_sha256, online=False)
     archive = folder / delivery.asset("Python")
     with tempfile.TemporaryDirectory(dir=folder, prefix="Переход #") as tmp:
         base = Path(tmp)

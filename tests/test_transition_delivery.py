@@ -36,7 +36,7 @@ class DeliveryTests(unittest.TestCase):
             delivery.check_assets(item, self.expected)
             item.update(draft=False, published_at="2026-01-01T00:00:00Z")
             manifest = build_release_manifest(delivery.REPO, [item], stable_tag=delivery.tag())
-            self.assertEqual(manifest["channels"]["stable"], delivery.tag())
+            self.assertEqual(manifest["channels"]["stable"], delivery.python_tag())
             entries = parse_release_manifest(manifest, expected_repository=delivery.REPO)
             releases = [parse_release(e) for e in entries]
             for kind, pick in (("Unity", find_latest_unity_asset), ("Python", find_latest_python_full)):
@@ -109,6 +109,37 @@ class DeliveryTests(unittest.TestCase):
         with patch.object(delivery, "api", return_value=[item]):
             with self.assertRaisesRegex(ValueError, "lost its tag"):
                 delivery.release(optional=True)
+
+    def test_revision_requires_a_newer_build_of_the_same_base(self):
+        plan = dict(tag="v2026.01.01", revision=dict(build="v2026.01.01.2",
+                    previous="v2026.01.01.1", previous_id=42, previous_sha256="b" * 64,
+                    tag_commit="a" * 40, release_id=11))
+        with patch.object(delivery, "python_tag", return_value=plan["revision"]["build"]):
+            delivery.validate_revision(plan)
+            for stale in ("v2026.01.01.2", "v2026.01.01.3", "v2025.12.31", "invalid"):
+                with patch.dict(plan["revision"], previous=stale), self.assertRaises(ValueError):
+                    delivery.validate_revision(plan)
+
+    def test_revision_recovery_protects_previous_python(self):
+        plan = dict(revision=dict(previous="v2025.01.01", previous_id=70, release_id=88,
+                                  previous_sha256="1" * 64))
+        previous = dict(name="PythonBuild-v2025.01.01.zip", id=70, digest="sha256:" + "1" * 64,
+                        state="uploaded")
+        pending = dict(self.files[-1], name=delivery.pending_name(), id=71)
+        immutable = self.files[:-1]
+        item = dict(self.item, draft=False, id=88, assets=immutable + [previous, pending])
+        self.assertEqual(delivery.revision_files(item, plan, self.expected), (previous, pending, None))
+        with patch.dict(previous, id=80), self.assertRaisesRegex(ValueError, "Previous Python"):
+            delivery.revision_files(item, plan, self.expected)
+        with patch.dict(pending, digest="bad"), self.assertRaises(ValueError):
+            delivery.revision_files(item, plan, self.expected)
+        with patch.dict(immutable[0], size=0), self.assertRaises(ValueError):
+            delivery.revision_files(item, plan, self.expected)
+        promoted = dict(self.files[-1], id=71)
+        for assets in (immutable + [previous, promoted], immutable + [promoted]):
+            self.assertEqual(delivery.revision_files(dict(item, assets=assets), plan, self.expected)[2], promoted)
+        with self.assertRaises(ValueError):
+            delivery.revision_files(dict(item, assets=item["assets"] + [promoted]), plan, self.expected)
 
     def test_cannot_publish_from_staging_branch(self):
         with patch.dict(delivery.os.environ, {"GITHUB_REF": "refs/heads/codex/test"}), \
