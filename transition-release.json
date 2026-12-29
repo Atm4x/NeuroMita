@@ -14,12 +14,12 @@
     "package_sha256": "1982f0fc351b18638406c38b9d21be84ce440d0309e021f833d39b5d25f78e16",
     "disk_bytes": 3446810147
   },
-  "python_payload_sha256": "f1071851447e8cc8e789518f8838c0d45e168a696dd4c0cae08a8ac2f82d744f",
+  "python_payload_sha256": "0441923154817fc2f8e63d29df2d9725754643664068e38599a99ceb1ed161ca",
   "revision": {
-    "build": "v2026.12.29.1",
-    "previous": "v2026.12.29",
-    "previous_id": 966141540,
-    "previous_sha256": "01b8f9349d989edb0b8294df01761283f840720225c668259d37204f029bba82",
+    "build": "v2026.12.29.2",
+    "previous": "v2026.12.29.1",
+    "previous_id": 966277562,
+    "previous_sha256": "ed7b9233ddbcad41f0c241356fda43f8468edbb46758bd9567b204a050642f0a",
     "release_id": 501540954,
     "tag_commit": "cc7d5b98bf7cc113b17e8d7a5348bb39d5fe6421"
   }

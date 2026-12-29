@@ -1,6 +1,7 @@
 """Opt-in Rust installation and post-shutdown Launcher handoff."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -51,6 +52,7 @@ def _failure_detail(detail):
                              "A character still has duplicate memories."),
         "MEMORY": ("Rust не принял запись памяти персонажа.", "Rust rejected a character memory."),
         "OBSERVER": ("Не удалось определить участника истории.", "Could not match a history participant."),
+        "ARCHIVE-BYTES": ("Архив сессии слишком велик.", "The session archive is too large."),
         "LIMIT": ("Превышен лимит архива истории.", "The history archive exceeds an import limit."),
         "DISK": ("На диске закончилось место.", "The disk is full."),
         "DATABASE": ("Нарушена целостность базы истории.", "The history database is damaged."),
@@ -87,6 +89,8 @@ def transition_progress(text, update):
         sessions = _("Сессий", "Sessions")
         events = _("Событий", "Events")
         text = f"{label} {minutes:02d}:{seconds:02d} · {sessions} {history[2]} · {events} {history[3]}"
+    elif text == "History retry":
+        text = _("Переношу крупные изображения в отдельный архив…", "Moving large images to a separate archive…")
     elif text == "History check":
         text = _("Проверка истории…", "Checking history…")
     elif text == "Settings …":
@@ -109,6 +113,39 @@ def _ensure_tester_code(parent, settings):
     settings.set("TESTER_CODE", code.strip())
     settings.save()
     return True
+
+
+def _migration_summary(report):
+    lines = []
+    issues = report.get("python_settings", [])
+    if set(issues) & {"profile_incomplete", "profile_incompatible"}:
+        lines.append(_("Настройки и API остались в Python. Перед игрой настройте их в Rust.",
+                       "Settings and API profiles remain in Python. Configure them in Rust before playing."))
+    elif "preferences" in issues:
+        lines.append(_("Проверьте настройки Rust. Часть параметров осталась в Python.",
+                       "Review Rust settings. Some preferences remain in Python."))
+    elif "language" in issues:
+        lines.append(_("Выберите язык в Rust. Прежний язык не поддерживается.",
+                       "Select a language in Rust. The previous language is unsupported."))
+    legacy = report.get("python_archive", {})
+    media = report.get("python_media", {})
+    for count, ru, en in (
+        (legacy.get("archived_variables"), "Переменных в python-knowledge-archive.sqlite3",
+         "Variables in python-knowledge-archive.sqlite3"),
+        (legacy.get("archived_memories"), "Несовместимых воспоминаний в архиве", "Incompatible memories archived"),
+        (legacy.get("duplicate_memories"), "Повторов памяти в архиве", "Duplicate memories archived"),
+        (legacy.get("remapped_memories"), "Обновлены номера воспоминаний", "Renumbered memories"),
+        (media.get("external_images"), "Ссылок на внешние изображения осталось в Python",
+         "External image references left in Python"),
+        (media.get("archived_images"), "Изображений отдельно в python-images.sqlite3",
+         "Images stored separately in python-images.sqlite3"),
+    ):
+        if count:
+            lines.append(f"{_(ru, en)} — {count}")
+    if lines:
+        lines.append(_("Исходные данные Python сохранены. Отчёт и архивы находятся в TestTransition/UserData.",
+                       "Original Python data is intact. Find the report and archives in TestTransition/UserData."))
+    return "\n".join(lines)
 
 
 def create_transition_button(
@@ -138,6 +175,15 @@ def create_transition_button(
         show_error(button, error)
 
     def installed(operation_id):
+        try:
+            path = root / "TestTransition/UserData/migration-report.json"
+            summary = _migration_summary(json.loads(path.read_bytes()))
+        except (OSError, ValueError, TypeError, AttributeError):
+            summary = _("Не удалось прочитать отчёт. Проверьте перенос в Rust.",
+                        "Could not read the migration report. Check the imported profile in Rust.")
+        if summary:
+            hide_progress()
+            QMessageBox.information(button, _("Перенос завершён", "Transfer complete"), summary)
         button.window().pending_rust_transition = Transition(root, operation_id)
         button.window().close()
 

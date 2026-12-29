@@ -71,6 +71,64 @@ class TestTransition(unittest.TestCase):
             (rust / "neuromita.exe").write_bytes(b"fixture")
         release["package_sha256"] = transition.package_digest(stage)
 
+    def test_isolate_invalid_records_and_remap_duplicate_ids(self):
+        world(self.source)
+        with closing(sqlite3.connect(self.source)) as db, db:
+            db.executemany("INSERT INTO variables VALUES('Crazy',?,?)",
+                           [("bad key", "0"), ("broken", "{")] + [(f"GAME_{i}", "1") for i in range(65)])
+            db.executemany("INSERT INTO memories(character_id,eternal_id,content,priority) VALUES('Crazy',?,?,?)",
+                           [(1, "Other", "Normal"), (2, "Bad", "invalid")])
+        with closing(sqlite3.connect(self.source)) as db:
+            projected, report = transition._knowledge_source(self.source, db, self.root)
+        self.assertEqual(report["archived_memories"], 1)
+        self.assertEqual(report["remapped_memories"], 1)
+        self.assertEqual(report["archived_variables"], 4)
+        with closing(sqlite3.connect(projected)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM variables WHERE character_id='Crazy'").fetchone(), (64,))
+            self.assertEqual(db.execute("SELECT COUNT(DISTINCT eternal_id) FROM memories "
+                                        "WHERE character_id='Crazy'").fetchone(), (4,))
+        with closing(sqlite3.connect(self.root / report["file"])) as db:
+            self.assertEqual(set(db.execute("SELECT reason FROM variable_reasons")),
+                             {("capacity",), ("name",), ("json",)})
+            self.assertEqual(db.execute("SELECT content FROM memories").fetchone(), ("Bad",))
+
+    def test_retry_replaces_only_images_and_discards_failed_database(self):
+        import hashlib
+        from rust_media import prepare_session
+
+        key = "sha256:" + hashlib.sha256(b"image/jpeg\x00abc").hexdigest()
+        payload = {"content": [{"type": "image_ref", "asset_id": key}, {"type": "text", "text": "hello"},
+                               {"type": "image_url", "image_url": {"url": "file:///missing"}}]}
+        event = {"payload": dict(payload, message=payload)}
+        path = self.root / "archive.json"
+        path.write_text(json.dumps({"events": [event], "operations": [{"intent": {"events": [event]}}],
+                                    "assets": [{"asset_id": key, "media_type": "image/jpeg", "base64": "YWJj"}]}))
+        data = self.root / "data"
+        data.mkdir()
+        self.assertEqual(prepare_session(path, data), (1, 1, 0))
+
+        def attempt(command, attempt_dir, *_):
+            db = attempt_dir / "timeline.sqlite3"
+            self.assertFalse(db.exists())
+            db.touch()
+            current = json.loads(path.read_bytes())
+            self.assertEqual(current["events"], current["operations"][0]["intent"]["events"])
+            if current["assets"]:
+                raise transition.HistoryImportError(1, b"archive byte limit", 1, 1)
+            parts = current["events"][0]["payload"]["content"]
+            self.assertIn(key, parts[0]["text"])
+            self.assertEqual(parts[1]["text"], "hello")
+            self.assertNotIn("file:", parts[2]["text"])
+            return b"ok"
+
+        media = {"archived_images": 0}
+        with patch.object(transition, "_run_import", side_effect=attempt):
+            self.assertEqual(transition._import_attempt(["--data-dir", str(data)], data, 1, 1,
+                                                       lambda _: None, [path], media), b"ok")
+        self.assertEqual(media["archived_images"], 1)
+        with closing(sqlite3.connect(data / "python-images.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT content FROM images").fetchone(), (b"abc",))
+
     def test_conflicts_are_isolated_by_owner_kind_and_state(self):
         world(self.source)
         with closing(sqlite3.connect(self.source)) as db, db:
@@ -96,7 +154,7 @@ class TestTransition(unittest.TestCase):
         with closing(sqlite3.connect(projected)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM memories").fetchone(), (10,))
             self.assertEqual(set(db.execute("SELECT character_id,key FROM variables WHERE key!='note'")),
-                             {("Crazy", "GAME_ACTUAL_INFO"), ("Kind", "custom")})
+                             {("Crazy", "GAME_ACTUAL_INFO")})
         with closing(sqlite3.connect(self.root / report["file"])) as db:
             self.assertEqual(set(db.execute("SELECT character_id,eternal_id FROM memories")),
                              {("Crazy", 4), ("Crazy", 8)})

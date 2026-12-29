@@ -55,6 +55,66 @@ def _has_profile(source: Path) -> bool:
     return False
 
 
+class _RejectedProfile(RuntimeError):
+    def __init__(self, result):
+        super().__init__(f"Rust settings transfer failed (exit {result.returncode})")
+        self.reason = (result.stderr or b"").strip()
+
+
+def stage_compatible_settings(root: Path, engine: Path, data: Path) -> list[str]:
+    """Recover only from input rejections. Never retry with a different provider or schema."""
+    source = root / "Settings"
+    if not _present(root, directory=True):
+        raise FileNotFoundError(root)
+    if not _present(source, directory=True):
+        stage_settings(root, engine, data)
+        return []
+    if data.resolve().is_relative_to(source.resolve()):
+        raise ValueError("Rust UserData cannot be inside Python Settings")
+    with TemporaryDirectory(dir=data.parent) as temp:
+        copy = Path(temp) / "Settings"
+        copy.mkdir()
+        for name in ("settings.json", "api_presets.json", "api_templates.json", "presets.json"):
+            if _present(source / name):
+                (copy / name).write_bytes((source / name).read_bytes())
+        schemas = source / "APIModelSchemas"
+        if _present(schemas, directory=True):
+            (copy / schemas.name).mkdir()
+            for item in schemas.iterdir():
+                if _present(item):
+                    (copy / schemas.name / item.name).write_bytes(item.read_bytes())
+        try:
+            configured = _has_profile(copy)
+        except ValueError:
+            return ["profile_incomplete"]
+        if not configured:
+            stage_settings(copy.parent, engine, data)
+            return []
+        prefs = copy / "settings.json"
+        values = _object(prefs)
+        notices = []
+        while True:
+            try:
+                stage_settings(copy.parent, engine, data)
+                return notices
+            except _RejectedProfile as error:
+                if error.reason in (b'Error: "preferences_review_failed"', b'Error: "invalid_preferences"'):
+                    if "LANGUAGE" in values and values["LANGUAGE"] not in ("RU", "EN"):
+                        del values["LANGUAGE"]
+                        notices.append("language")
+                    elif "preferences" not in notices:
+                        values = {k: v for k, v in values.items() if k == "LAST_API_PRESET_ID"}
+                        notices.append("preferences")
+                    else:
+                        return ["profile_incompatible"]
+                    prefs.write_text(json.dumps(values, ensure_ascii=False), encoding="utf-8")
+                elif error.reason in (b'Error: "catalog_review_failed"', b'Error: "active_preset_unavailable"',
+                                     b'Error: "invalid_schemas"', b'Error: "unrepresented_schemas"'):
+                    return ["profile_incompatible"]
+                else:
+                    raise
+
+
 def stage_settings(root: Path, engine: Path, data: Path) -> None:
     """Call after package verification and Python settings flush, before Rust starts.
 
@@ -86,13 +146,13 @@ def stage_settings(root: Path, engine: Path, data: Path) -> None:
         try:
             result = subprocess.run(
                 [str(tool), str(source), str(profile)], cwd=scratch,
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except subprocess.TimeoutExpired:
             raise RuntimeError("Rust settings transfer timed out") from None
         if result.returncode:
-            raise RuntimeError(f"Rust settings transfer failed (exit {result.returncode})")
+            raise _RejectedProfile(result)
         if not _present(profile, directory=True):
             raise RuntimeError("Missing staged Rust profile")
         for name in _PROFILE:

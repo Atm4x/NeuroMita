@@ -141,10 +141,11 @@ def _stamp(build: Path, output: Path, release: dict):
             if key in seen or key.startswith("settings/"):
                 raise ValueError(f"Duplicate or private pyz entry: {entry.filename}")
             seen.add(key)
-            if key not in {"rust_transition.py", "rust_settings.py"}:
+            if key not in {"rust_transition.py", "rust_settings.py", "rust_media.py"}:
                 dst.writestr(entry, src.read(entry))
         dst.writestr("rust_transition.py", module)
         dst.write(SRC / "rust_settings.py", "rust_settings.py")
+        dst.write(SRC / "rust_media.py", "rust_media.py")
 
 
 def prepare(python_build: Path, rust_dir: Path, unity_zip: Path, rust_url: str,

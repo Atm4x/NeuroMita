@@ -33,6 +33,42 @@ class SettingsTransferTests(unittest.TestCase):
         (self.source / "api_templates.json").write_text('{}')
         (self.source / "api_presets.json").write_text('{"presets":{"18":{"key":"dummy"}}}')
 
+    def test_partial_profile_is_explicit_and_never_switches_provider(self):
+        from src.rust_settings import stage_compatible_settings
+
+        self.configured()
+        settings = self.source / "settings.json"
+        original = b'{"LAST_API_PRESET_ID":18,"LANGUAGE":"UK","CUSTOM":2}'
+        settings.write_bytes(original)
+
+        def stage(args, **kwargs):
+            prefs = json.loads((Path(args[1]) / "settings.json").read_bytes())
+            self.assertEqual(prefs["LAST_API_PRESET_ID"], 18)
+            if "LANGUAGE" in prefs:
+                return subprocess.CompletedProcess(args, 1, stderr=b'Error: "preferences_review_failed"')
+            self.assertEqual(prefs["CUSTOM"], 2)
+            profile = Path(args[2])
+            profile.mkdir()
+            for name in ("settings.json", "presets.json", "preset-credentials.json"):
+                (profile / name).write_bytes(b'{"ok":1}')
+            return subprocess.CompletedProcess(args, 0)
+
+        self.run.side_effect = stage
+        self.assertEqual(stage_compatible_settings(self.root, self.engine, self.data), ["language"])
+        self.assertEqual(settings.read_bytes(), original)
+        self.assertEqual(self.run.call_count, 2)
+
+    def test_missing_catalog_is_reported_but_operational_errors_still_abort(self):
+        from src.rust_settings import stage_compatible_settings
+
+        self.configured()
+        self.run.return_value = subprocess.CompletedProcess([], 1, stderr=b'Error: "settings_write_failed"')
+        with self.assertRaises(RuntimeError):
+            stage_compatible_settings(self.root, self.engine, self.data)
+        (self.source / "api_presets.json").unlink()
+        self.assertEqual(stage_compatible_settings(self.root, self.engine, self.data), ["profile_incomplete"])
+        self.assertFalse(self.data.exists())
+
     def test_new_install_and_empty_catalog_need_no_tool(self):
         self.transfer()
         self.source.mkdir()

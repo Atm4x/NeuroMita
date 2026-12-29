@@ -172,6 +172,7 @@ class HistoryImportError(RuntimeError):
             (b"duplicate memory content", "MEMORY-DUPLICATE"),
             (b"duplicate rag-only memory content", "MEMORY-DUPLICATE"),
             (b"missing python observer binding", "OBSERVER"),
+            (b"archive byte limit", "ARCHIVE-BYTES"),
             (b"archive collection limit", "LIMIT"),
             (b"invalid native memory", "MEMORY"),
             (b"memory operation", "MEMORY"),
@@ -220,24 +221,69 @@ _VARIABLE_JSON_BYTES = 4096
 _ARCHIVE_NAME = "python-knowledge-archive.sqlite3"
 
 
+_CORE_VARIABLES = {"CHARACTER_ID", "CURRENT_INPUT", "ACCEPTED_REPLIES", "attitude", "boredom", "stress"}
+
+
+def _variable_conflicts(db):
+    import re
+    from collections import Counter
+
+    used = Counter()
+    # Reserve native slots for user variables before volatile game snapshots.
+    for owner, key, raw in db.execute(
+            "SELECT character_id,key,value FROM variables ORDER BY character_id,substr(key,1,5)='GAME_',key"):
+        if owner == "_system" or key in _CORE_VARIABLES:
+            continue
+        if not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]{0,79}", key):
+            yield owner, key, "name"
+            continue
+        try:
+            value = json.loads(raw)
+            size = len(json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode())
+        except (ValueError, RecursionError, TypeError):
+            yield owner, key, "json"
+            continue
+        if size > _VARIABLE_JSON_BYTES:
+            yield owner, key, "size"
+        elif used[owner] >= 64:
+            yield owner, key, "capacity"
+        else:
+            used[owner] += 1
+
+
 def _legacy_conflicts(db):
     from collections import defaultdict
 
-    snapshots = []
-    for owner, raw in db.execute("SELECT character_id,value FROM variables WHERE key='GAME_ACTUAL_INFO'"):
-        value = json.loads(raw)
-        if isinstance(value, str) and len(json.dumps(value, ensure_ascii=False).encode()) > _VARIABLE_JSON_BYTES:
-            snapshots.append((owner, "GAME_ACTUAL_INFO"))
-
+    snapshots = list(_variable_conflicts(db))
     columns = {row[1] for row in db.execute("PRAGMA table_info(memories)")}
     forgotten = "is_forgotten" if "is_forgotten" in columns else "0"
     groups = defaultdict(list)
     ranks = {"low": 0, "normal": 1, "high": 2, "critical": 3}
-    for owner, row_id, text, kind, priority, hidden in db.execute(
-            f"SELECT character_id,id,content,lower(type),lower(priority),{forgotten} FROM memories "
-            "WHERE is_deleted=0 AND lower(type) IN ('fact','seed_lore')"):
-        if hidden not in (0, 1) or priority not in ranks:
-            raise ValueError("Invalid Python memory metadata")
+    rejected = []
+    entities = "entities" if "entities" in columns else "NULL"
+    for owner, row_id, text, kind, priority, hidden, deleted, names in db.execute(
+            f"SELECT character_id,id,content,lower(type),lower(priority),{forgotten},is_deleted,{entities} "
+            "FROM memories"):
+        if hidden not in (0, 1) or deleted not in (0, 1) or priority not in ranks:
+            rejected.append((row_id, "metadata"))
+            continue
+        if not isinstance(text, str) or not text.strip():
+            rejected.append((row_id, "content"))
+            continue
+        if names is not None:
+            try:
+                items = json.loads(names)
+                if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+                    raise ValueError
+            except (TypeError, ValueError, RecursionError):
+                rejected.append((row_id, "entities"))
+                continue
+        if kind not in ("fact", "seed_lore"):
+            if not kind or not kind.startswith("island:"):
+                rejected.append((row_id, "type"))
+            continue
+        if deleted:
+            continue
         key = owner, kind, " ".join(text.split()).lower()
         groups[key].append((not hidden, ranks[priority], row_id))
 
@@ -247,12 +293,27 @@ def _legacy_conflicts(db):
             # Prefer a visible record, then higher priority and the most recent row.
             retained = max(group)[2]
             aliases.extend((row_id, retained) for _, _, row_id in group if row_id != retained)
-    return snapshots, aliases
+    return snapshots, aliases, rejected
+
+
+def _memory_ids(db, aliases, rejected):
+    excluded = {row for row, _ in aliases + rejected}
+    seen = set()
+    next_id = db.execute("SELECT coalesce(max(eternal_id),0) FROM memories").fetchone()[0]
+    for row, owner, identity in db.execute(
+            "SELECT id,character_id,eternal_id FROM memories ORDER BY is_deleted,id DESC"):
+        if row in excluded:
+            continue
+        if (owner, identity) in seen:
+            next_id += 1
+            yield row, owner, identity, next_id
+        seen.add((owner, identity))
 
 
 def _knowledge_source(snapshot: Path, db, data: Path):
-    snapshots, aliases = _legacy_conflicts(db)
-    if not snapshots and not aliases:
+    snapshots, aliases, rejected = _legacy_conflicts(db)
+    remapped = list(_memory_ids(db, aliases, rejected))
+    if not snapshots and not aliases and not remapped and not rejected:
         return snapshot, None
 
     # Only project the two tables. Never run triggers or change the source or its snapshot.
@@ -267,35 +328,84 @@ def _knowledge_source(snapshot: Path, db, data: Path):
         output.execute("BEGIN")
         output.execute("CREATE TABLE legacy.memory_aliases(id INTEGER PRIMARY KEY, retained_id INTEGER NOT NULL)")
         output.executemany("INSERT INTO legacy.memory_aliases VALUES(?,?)", aliases)
-        output.execute("CREATE TEMP TABLE oversized(character_id,key,PRIMARY KEY(character_id,key))")
-        output.executemany("INSERT INTO oversized VALUES(?,?)", snapshots)
+        output.execute("CREATE TABLE legacy.memory_rejections(id INTEGER PRIMARY KEY, reason TEXT NOT NULL)")
+        output.executemany("INSERT INTO legacy.memory_rejections VALUES(?,?)", rejected)
+        output.execute("CREATE TABLE legacy.variable_reasons(character_id,key,reason,PRIMARY KEY(character_id,key))")
+        output.executemany("INSERT INTO legacy.variable_reasons VALUES(?,?,?)", snapshots)
         for table, condition in (
-                ("variables", "(character_id,key) IN (SELECT character_id,key FROM oversized)"),
-                ("memories", "id IN (SELECT id FROM legacy.memory_aliases)")):
+                ("variables", "(character_id,key) IN (SELECT character_id,key FROM legacy.variable_reasons)"),
+                ("memories", "id IN (SELECT id FROM legacy.memory_aliases UNION SELECT id FROM legacy.memory_rejections)")):
             output.execute(f"CREATE TABLE legacy.{table} AS SELECT * FROM original.{table} WHERE {condition}")
             output.execute(f"CREATE TABLE main.{table} AS SELECT * FROM original.{table} WHERE NOT ({condition})")
             total, kept, saved = (output.execute(f"SELECT count(*) FROM {schema}.{table}").fetchone()[0]
                                   for schema in ("original", "main", "legacy"))
-            if kept + saved != total or saved != (len(aliases) if table == "memories" else len(snapshots)):
+            if kept + saved != total or saved != (len(aliases) + len(rejected) if table == "memories" else len(snapshots)):
                 raise ValueError("Incomplete Python knowledge projection")
+        output.execute("CREATE TABLE legacy.memory_ids(id INTEGER PRIMARY KEY,character_id,original_id,imported_id)")
+        output.executemany("INSERT INTO legacy.memory_ids VALUES(?,?,?,?)", remapped)
+        output.execute("UPDATE main.memories SET eternal_id=(SELECT imported_id FROM legacy.memory_ids "
+                       "WHERE id=memories.id) WHERE id IN (SELECT id FROM legacy.memory_ids)")
     with closing(sqlite3.connect(archive.as_uri() + "?mode=ro", uri=True)) as saved_db:
         if saved_db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("Inconsistent Python knowledge archive")
     return projected, {"file": archive.name, "duplicate_memories": len(aliases),
-                       "oversized_game_snapshots": len(snapshots)}
+                       "archived_memories": len(rejected), "archived_variables": len(snapshots), "remapped_memories": len(remapped),
+                       "oversized_game_snapshots": sum(key == "GAME_ACTUAL_INFO" and reason == "size"
+                                                       for _, key, reason in snapshots)}
+
+
+def _import_attempt(args, data, sessions, count, progress, paths, media):
+    from rust_media import prepare_session
+
+    if not paths:
+        return _run_import(args, data, sessions, count, progress)
+
+    # A rejected replay may already have populated SQLite. Each attempt starts
+    # with just the private staged profile. Never reuse a partially imported DB.
+    while True:
+        with tempfile.TemporaryDirectory(dir=data.parent) as temp:
+            scratch = Path(temp)
+            attempt = scratch / "UserData"
+            shutil.copytree(data, attempt)
+            command = list(args)
+            command[command.index("--data-dir") + 1] = str(attempt)
+            try:
+                result = _run_import(command, attempt, sessions, count, progress)
+            except HistoryImportError as error:
+                if error.category != "ARCHIVE-BYTES":
+                    raise
+                for path in sorted(paths, key=lambda p: p.stat().st_size, reverse=True):
+                    _, _, moved = prepare_session(path, data, reduce=True)
+                    if moved:
+                        media["archived_images"] += moved
+                        progress("History retry")
+                        break
+                else:
+                    raise
+            else:
+                data.rename(scratch / "initial")
+                attempt.rename(data)
+                return result
 
 
 def _import_world(snapshot: Path | None, engine: Path, data: Path, progress: Callable[[str], None]) -> None:
     from datetime import datetime
     from rust_history import export_sessions
+    from rust_media import prepare_session
 
     args = [str(engine), "import-python-history", "--data-dir", str(data)]
     legacy = None
     count = 0
     sessions = 0
+    paths = []
+    media = {"external_images": 0, "archived_images": 0}
     if snapshot:
         archive, branch, others = export_sessions(snapshot, snapshot.with_name("sessions"))
-        count = sum(len(json.loads(path.read_bytes())["events"]) for path in [archive, *others])
+        paths = [archive, *others]
+        for path in paths:
+            events, external, _ = prepare_session(path, data)
+            count += events
+            media["external_images"] += external
         if count or branch or others:
             sessions = 1 + len(others)
             args.extend(["--archive", str(archive)])
@@ -316,7 +426,7 @@ def _import_world(snapshot: Path | None, engine: Path, data: Path, progress: Cal
         if sessions or knowledge:
             args.append("--canonical-owners")
 
-    output = _run_import(args, data, sessions, count, progress)
+    output = _import_attempt(args, data, sessions, count, progress, paths, media)
     progress("History check")
     report = json.loads(output)
     if (report.get("profile_ready") is not True or report["events"] != count
@@ -330,8 +440,9 @@ def _import_world(snapshot: Path | None, engine: Path, data: Path, progress: Cal
             raise ValueError("Inconsistent Rust timeline")
     if legacy:
         report["python_archive"] = legacy
-        output = json.dumps(report).encode()
-    (data / "migration-report.json").write_bytes(output)
+    if any(media.values()):
+        report["python_media"] = media
+    (data / "migration-report.json").write_bytes(json.dumps(report).encode())
 
 
 def _journal(stage, operation, release, fresh):
@@ -350,16 +461,22 @@ def _journal(stage, operation, release, fresh):
 
 def _settings_fingerprint(root: Path):
     result = {}
-    for name in ("settings.json", "api_presets.json", "api_templates.json", "distribution.json"):
+    for name in ("settings.json", "api_presets.json", "api_templates.json", "distribution.json", "presets.json"):
         path = root / "Settings" / name
         if os.path.lexists(path):
             _check_path(path)
             result[name] = _sha(path)
+    schemas = root / "Settings/APIModelSchemas"
+    if os.path.lexists(schemas):
+        _check_path(schemas, True)
+        for path in schemas.iterdir():
+            _check_path(path)
+            result[f"APIModelSchemas/{path.name}"] = _sha(path)
     return result
 
 
 def install(root: Path, progress: Callable[[str], None]) -> str:
-    from rust_settings import stage_settings
+    from rust_settings import stage_compatible_settings
 
     root = root.resolve()
     if not available(root):
@@ -382,12 +499,17 @@ def install(root: Path, progress: Callable[[str], None]) -> str:
         (saves / "user_profile.json").write_bytes(b"{}")
         progress("Settings …")
         settings_before = _settings_fingerprint(root)
-        stage_settings(root, engine, data)
+        notices = stage_compatible_settings(root, engine, data)
         data.mkdir(exist_ok=True)
         shutil.copytree(stage / "Rust/Prompts", data / "Prompts")
         with _snapshot(root, work) as snapshot:
             progress("History …")
             _import_world(snapshot, engine, data, progress)
+        if notices:
+            report_path = data / "migration-report.json"
+            report = json.loads(report_path.read_bytes())
+            report["python_settings"] = notices
+            report_path.write_bytes(json.dumps(report).encode())
         if settings_before != _settings_fingerprint(root):
             raise RuntimeError("Settings changed during transfer")
         for directory in (data, saves):
