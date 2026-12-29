@@ -308,7 +308,7 @@ def _extract_zip_with_expand_archive(
     archive_arg = str(archive).replace("'", "''")
     stage_dir_arg = str(stage_dir).replace("'", "''")
     script = (
-        "Expand-Archive "
+        "$ErrorActionPreference = 'Stop'; Expand-Archive "
         f"-LiteralPath '{archive_arg}' "
         f"-DestinationPath '{stage_dir_arg}' "
         "-Force"
@@ -329,6 +329,15 @@ def _extract_zip_with_expand_archive(
             tail = summary[-1] if summary else f"exit code {code}"
             log(f"Expand-Archive failed: {tail}.", "warning")
             shutil.rmtree(stage_dir, ignore_errors=True)
+            return False
+
+        # Some PowerShell hosts report exit 0 even after a non-terminating extraction error.
+        with zipfile.ZipFile(archive) as source:
+            expected = {Path(item.filename): item.file_size for item in source.infolist() if not item.is_dir()}
+        actual = {file.relative_to(stage_dir): file.stat().st_size
+                  for file in stage_dir.rglob("*") if file.is_file()}
+        if actual != expected:
+            log("Expand-Archive returned incomplete files, falling back to Python.", "warning")
             return False
 
         for child in list(stage_dir.iterdir()):

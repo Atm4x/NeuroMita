@@ -120,6 +120,35 @@ class TestTransition(unittest.TestCase):
         self.assertEqual(legacy["oversized_game_snapshots"], 1)
         self.assertTrue((self.package / "UserData" / legacy["file"]).is_file())
 
+    def test_incomplete_powershell_zip_falls_back_before_install(self):
+        import zipfile
+        from utils import archive_utils
+
+        archive = self.root / "sample.zip"
+        with zipfile.ZipFile(archive, "w") as source:
+            source.writestr("a", "complete")
+            source.writestr("b", "second")
+        for partial in (False, True):
+            target = self.root / str(partial)
+
+            def incomplete(*args, **kwargs):
+                if partial:
+                    stage = self.root / f".{target.name}.expand_archive_tmp"
+                    (stage / "a").write_bytes(b"bad")
+                    (stage / "extra").write_bytes(b"unexpected")
+                return 0, ""
+
+            with ExitStack() as stack:
+                for name in ("find_7z_executable", "find_winrar_executable"):
+                    stack.enter_context(patch.object(archive_utils, name, return_value=None))
+                stack.enter_context(patch.object(archive_utils.shutil, "which", return_value="powershell.exe"))
+                runner = stack.enter_context(patch.object(archive_utils, "_run_command_with_heartbeat",
+                                                          side_effect=incomplete))
+                archive_utils.extract_archive(archive, target)
+                runner.assert_called_once()
+            self.assertEqual({p.name: p.read_bytes() for p in target.iterdir()},
+                             {"a": b"complete", "b": b"second"})
+
     def test_import_error_does_not_expose_private_stderr(self):
         for reason, expected in (("invalid character variable value or name", "VARIABLE"),
                                  ("duplicate memory content", "MEMORY-DUPLICATE"),
