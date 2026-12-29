@@ -162,18 +162,40 @@ def _import_activity(process, data: Path):
     return cpu, sorted(files)
 
 
+class HistoryImportError(RuntimeError):
+    def __init__(self, status, stderr, sessions, events):
+        # Only allowlisted categories and counters may reach logs or the UI.
+        reason = (stderr or b"").lower()
+        rules = (
+            (b"invalid character variable value or name", "VARIABLE"),
+            (b"invalid json variable", "VARIABLE"),
+            (b"duplicate memory content", "MEMORY-DUPLICATE"),
+            (b"duplicate rag-only memory content", "MEMORY-DUPLICATE"),
+            (b"missing python observer binding", "OBSERVER"),
+            (b"archive collection limit", "LIMIT"),
+            (b"invalid native memory", "MEMORY"),
+            (b"memory operation", "MEMORY"),
+            (b"database or disk is full", "DISK"),
+            (b"database disk image is malformed", "DATABASE"),
+            (b"database is locked", "LOCKED"),
+            (b"attachment", "ATTACHMENT"),
+        )
+        self.category = next((name for token, name in rules if token in reason), "UNKNOWN")
+        super().__init__(f"NM-HISTORY-{self.category} (exit {status}, sessions={sessions}, events={events})")
+
+
 def _run_import(args, data: Path, sessions: int, events: int, progress: Callable[[str], None]) -> bytes:
     started = time.monotonic()
     last_active = started
     progress(f"History 0 {sessions} {events}")
     with subprocess.Popen(args, cwd=Path(args[0]).parent, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
         try:
             activity = _import_activity(process, data)
             while True:
                 try:
-                    output, _ = process.communicate(timeout=_HISTORY_POLL_SECONDS)
+                    output, stderr = process.communicate(timeout=_HISTORY_POLL_SECONDS)
                     break
                 except subprocess.TimeoutExpired:
                     now = time.monotonic()
@@ -189,8 +211,78 @@ def _run_import(args, data: Path, sessions: int, events: int, progress: Callable
             process.communicate()
             raise
         if process.returncode:
-            raise RuntimeError(f"Rust history import failed (exit {process.returncode})")
+            raise HistoryImportError(process.returncode, stderr, sessions, events)
         return output
+
+
+# Match the pinned Core's JSON byte budget and per-owner memory uniqueness.
+_VARIABLE_JSON_BYTES = 4096
+_ARCHIVE_NAME = "python-knowledge-archive.sqlite3"
+
+
+def _legacy_conflicts(db):
+    from collections import defaultdict
+
+    snapshots = []
+    for owner, raw in db.execute("SELECT character_id,value FROM variables WHERE key='GAME_ACTUAL_INFO'"):
+        value = json.loads(raw)
+        if isinstance(value, str) and len(json.dumps(value, ensure_ascii=False).encode()) > _VARIABLE_JSON_BYTES:
+            snapshots.append((owner, "GAME_ACTUAL_INFO"))
+
+    columns = {row[1] for row in db.execute("PRAGMA table_info(memories)")}
+    forgotten = "is_forgotten" if "is_forgotten" in columns else "0"
+    groups = defaultdict(list)
+    ranks = {"low": 0, "normal": 1, "high": 2, "critical": 3}
+    for owner, row_id, text, kind, priority, hidden in db.execute(
+            f"SELECT character_id,id,content,lower(type),lower(priority),{forgotten} FROM memories "
+            "WHERE is_deleted=0 AND lower(type) IN ('fact','seed_lore')"):
+        if hidden not in (0, 1) or priority not in ranks:
+            raise ValueError("Invalid Python memory metadata")
+        key = owner, kind, " ".join(text.split()).lower()
+        groups[key].append((not hidden, ranks[priority], row_id))
+
+    aliases = []
+    for group in groups.values():
+        if len(group) > 1:
+            # Prefer a visible record, then higher priority and the most recent row.
+            retained = max(group)[2]
+            aliases.extend((row_id, retained) for _, _, row_id in group if row_id != retained)
+    return snapshots, aliases
+
+
+def _knowledge_source(snapshot: Path, db, data: Path):
+    snapshots, aliases = _legacy_conflicts(db)
+    if not snapshots and not aliases:
+        return snapshot, None
+
+    # Only project the two tables. Never run triggers or change the source or its snapshot.
+    projected = snapshot.with_name("knowledge.sqlite3")
+    archive = data / _ARCHIVE_NAME
+    for target in (projected, archive):
+        target.touch(exist_ok=False)
+    with closing(sqlite3.connect(projected, uri=True)) as output, output:
+        output.execute("PRAGMA trusted_schema=OFF")
+        output.execute("ATTACH DATABASE ? AS original", (snapshot.as_uri() + "?mode=ro",))
+        output.execute("ATTACH DATABASE ? AS legacy", (str(archive),))
+        output.execute("BEGIN")
+        output.execute("CREATE TABLE legacy.memory_aliases(id INTEGER PRIMARY KEY, retained_id INTEGER NOT NULL)")
+        output.executemany("INSERT INTO legacy.memory_aliases VALUES(?,?)", aliases)
+        output.execute("CREATE TEMP TABLE oversized(character_id,key,PRIMARY KEY(character_id,key))")
+        output.executemany("INSERT INTO oversized VALUES(?,?)", snapshots)
+        for table, condition in (
+                ("variables", "(character_id,key) IN (SELECT character_id,key FROM oversized)"),
+                ("memories", "id IN (SELECT id FROM legacy.memory_aliases)")):
+            output.execute(f"CREATE TABLE legacy.{table} AS SELECT * FROM original.{table} WHERE {condition}")
+            output.execute(f"CREATE TABLE main.{table} AS SELECT * FROM original.{table} WHERE NOT ({condition})")
+            total, kept, saved = (output.execute(f"SELECT count(*) FROM {schema}.{table}").fetchone()[0]
+                                  for schema in ("original", "main", "legacy"))
+            if kept + saved != total or saved != (len(aliases) if table == "memories" else len(snapshots)):
+                raise ValueError("Incomplete Python knowledge projection")
+    with closing(sqlite3.connect(archive.as_uri() + "?mode=ro", uri=True)) as saved_db:
+        if saved_db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            raise ValueError("Inconsistent Python knowledge archive")
+    return projected, {"file": archive.name, "duplicate_memories": len(aliases),
+                       "oversized_game_snapshots": len(snapshots)}
 
 
 def _import_world(snapshot: Path | None, engine: Path, data: Path, progress: Callable[[str], None]) -> None:
@@ -198,6 +290,7 @@ def _import_world(snapshot: Path | None, engine: Path, data: Path, progress: Cal
     from rust_history import export_sessions
 
     args = [str(engine), "import-python-history", "--data-dir", str(data)]
+    legacy = None
     count = 0
     sessions = 0
     if snapshot:
@@ -211,13 +304,15 @@ def _import_world(snapshot: Path | None, engine: Path, data: Path, progress: Cal
             for extra in others:
                 args.extend(["--extra-archive", str(extra)])
         with closing(sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
             knowledge = {"memories", "variables"} & tables
             if knowledge:
                 if len(knowledge) != 2:
                     raise ValueError("Incomplete knowledge database")
+                source, legacy = _knowledge_source(snapshot, db, data)
                 offset = datetime.now().astimezone().strftime("%z")
-                args.extend(["--knowledge", str(snapshot), "--offset", offset[:3] + ":" + offset[3:]])
+                args.extend(["--knowledge", str(source), "--offset", offset[:3] + ":" + offset[3:]])
         if sessions or knowledge:
             args.append("--canonical-owners")
 
@@ -233,6 +328,9 @@ def _import_world(snapshot: Path | None, engine: Path, data: Path, progress: Cal
         if (db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
                 or db.execute("PRAGMA foreign_key_check").fetchone()):
             raise ValueError("Inconsistent Rust timeline")
+    if legacy:
+        report["python_archive"] = legacy
+        output = json.dumps(report).encode()
     (data / "migration-report.json").write_bytes(output)
 
 

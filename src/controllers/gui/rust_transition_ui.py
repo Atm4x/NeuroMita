@@ -39,13 +39,39 @@ class Transition:
         )
 
 
+def _failure_detail(detail):
+    from rust_transition import HistoryImportError
+
+    if not isinstance(detail, HistoryImportError):
+        return str(detail)
+    messages = {
+        "VARIABLE": ("Проверьте размер, имя и формат переменных персонажей.",
+                     "Check the size, name and format of character variables."),
+        "MEMORY-DUPLICATE": ("У персонажа остались повторяющиеся воспоминания.",
+                             "A character still has duplicate memories."),
+        "MEMORY": ("Rust не принял запись памяти персонажа.", "Rust rejected a character memory."),
+        "OBSERVER": ("Не удалось определить участника истории.", "Could not match a history participant."),
+        "LIMIT": ("Превышен лимит архива истории.", "The history archive exceeds an import limit."),
+        "DISK": ("На диске закончилось место.", "The disk is full."),
+        "DATABASE": ("Нарушена целостность базы истории.", "The history database is damaged."),
+        "LOCKED": ("База занята. Закройте другие копии игры и лаунчера.",
+                   "The database is busy. Close other instances of the game and launcher."),
+        "ATTACHMENT": ("Ошибка переноса вложения.", "An attachment could not be imported."),
+        "UNKNOWN": ("Rust остановил перенос истории.", "Rust stopped the history import."),
+    }
+    reason = _(*messages[detail.category])
+    advice = _("История Python сохранена. Отправьте в баг-трекер только код со счётчиками ниже.",
+               "Your Python history is intact. Send only the code and counts below to the bug tracker.")
+    return f"{reason}\n{advice}\n\n{detail}"
+
+
 def show_error(parent, detail):
     box = QMessageBox(parent)
     box.setTextFormat(Qt.TextFormat.PlainText)
     box.setIcon(QMessageBox.Icon.Critical)
     box.setWindowTitle(_("Переход на Rust", "Switch to Rust"))
     box.setText(_("Не удалось перейти на Rust.", "Could not switch to Rust."))
-    box.setInformativeText(str(detail))
+    box.setInformativeText(_failure_detail(detail))
     box.exec()
 
 

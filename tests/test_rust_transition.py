@@ -71,6 +71,67 @@ class TestTransition(unittest.TestCase):
             (rust / "neuromita.exe").write_bytes(b"fixture")
         release["package_sha256"] = transition.package_digest(stage)
 
+    def test_conflicts_are_isolated_by_owner_kind_and_state(self):
+        world(self.source)
+        with closing(sqlite3.connect(self.source)) as db, db:
+            db.execute("ALTER TABLE memories ADD COLUMN is_forgotten INTEGER DEFAULT 0")
+            db.executemany("INSERT INTO memories(character_id,eternal_id,content,type,priority,is_forgotten) "
+                           "VALUES(?,?,?,?,?,?)", [
+                               ("Crazy", 4, "  crazy  0 ", "fact", "High", 1),
+                               ("Crazy", 5, "Crazy 0", "seed_lore", "High", 1),
+                               ("Kind", 4, "Crazy 0", "fact", "Normal", 0),
+                               ("Crazy", 6, "Crazy 2", "fact", "Normal", 0),
+                               ("Crazy", 7, "Слово", "fact", "High", 1),
+                               ("Crazy", 8, "слово", "fact", "Low", 1)])
+            db.executemany("INSERT INTO variables VALUES(?,?,?)", [
+                ("Crazy", "GAME_ACTUAL_INFO", json.dumps("Я" * 2047)),
+                ("Kind", "GAME_ACTUAL_INFO", json.dumps("Я" * 2048)),
+                ("Kind", "custom", json.dumps("Я" * 2048))])
+        original = self.source.read_bytes()
+        with closing(sqlite3.connect(self.source)) as db:
+            projected, report = transition._knowledge_source(self.source, db, self.root)
+        self.assertEqual(self.source.read_bytes(), original)
+        self.assertEqual(report["duplicate_memories"], 2)
+        self.assertEqual(report["oversized_game_snapshots"], 1)
+        with closing(sqlite3.connect(projected)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM memories").fetchone(), (10,))
+            self.assertEqual(set(db.execute("SELECT character_id,key FROM variables WHERE key!='note'")),
+                             {("Crazy", "GAME_ACTUAL_INFO"), ("Kind", "custom")})
+        with closing(sqlite3.connect(self.root / report["file"])) as db:
+            self.assertEqual(set(db.execute("SELECT character_id,eternal_id FROM memories")),
+                             {("Crazy", 4), ("Crazy", 8)})
+            self.assertEqual(db.execute("SELECT value FROM variables").fetchone(), (json.dumps("Я" * 2048),))
+            self.assertEqual(set(db.execute("SELECT * FROM memory_aliases")), {(7, 1), (12, 11)})
+
+    @unittest.skipUnless(os.getenv("NM_RUST_DIR"), "needs compiled Rust")
+    def test_transition_with_legacy_conflicts(self):
+        world(self.source)
+        with closing(sqlite3.connect(self.source)) as db, db:
+            db.execute("ALTER TABLE memories ADD COLUMN is_forgotten INTEGER DEFAULT 0")
+            db.executemany("INSERT INTO memories(character_id,eternal_id,content,is_forgotten) "
+                           "VALUES('Crazy',?,?,1)", [(4, "Повтор"), (5, "повтор ")])
+            db.execute("INSERT INTO variables VALUES('Crazy','GAME_ACTUAL_INFO',?)", (json.dumps("Я" * 5000),))
+        before = self.source.read_bytes()
+        report = self.check_launcher()
+        self.assertEqual(before, self.source.read_bytes())
+        self.assertEqual(report["knowledge"]["owners"]["Crazy"]["added_memories"], 4)
+        legacy = report["python_archive"]
+        self.assertEqual(legacy["duplicate_memories"], 1)
+        self.assertEqual(legacy["oversized_game_snapshots"], 1)
+        self.assertTrue((self.package / "UserData" / legacy["file"]).is_file())
+
+    def test_import_error_does_not_expose_private_stderr(self):
+        for reason, expected in (("invalid character variable value or name", "VARIABLE"),
+                                 ("duplicate memory content", "MEMORY-DUPLICATE"),
+                                 ("missing Python observer binding", "OBSERVER"),
+                                 ("unrecognized", "UNKNOWN")):
+            script = f"import sys; print('private-value: {reason}', file=sys.stderr); sys.exit(1)"
+            with self.assertRaises(transition.HistoryImportError) as error:
+                transition._run_import([sys.executable, "-I", "-c", script],
+                                       self.root, 2, 17, lambda _: None)
+            self.assertEqual(str(error.exception), f"NM-HISTORY-{expected} (exit 1, sessions=2, events=17)")
+            self.assertIsNone(error.exception.__context__)
+
     def test_busy_import_outlives_ten_minutes(self):
         messages = []
         timeout = subprocess.TimeoutExpired("engine", 5)
