@@ -18,6 +18,7 @@ class MainWindowCoordinator:
         self._view = view
         self._presentation = presentation
         self._closed = False
+        self._offer_rust = None
 
     def initialize(self) -> None:
         if self._closed:
@@ -145,6 +146,9 @@ class MainWindowCoordinator:
         view_models = self._presentation.view_models
         if page_key == "home":
             page = factory(view, view_models.home(view), view._page_actions)
+            from controllers.gui.rust_transition_ui import bind_home_transition
+
+            self._offer_rust = bind_home_transition(page, self._presentation)
             view.home_page = page
             view.home_primary_button = page.primary_button
             return page
@@ -298,6 +302,10 @@ class MainWindowCoordinator:
         callback = getattr(sidebar, "refresh_version_label", None)
         if callable(callback):
             callback()
+
+    def offer_rust_on_startup(self) -> None:
+        if not self._closed and self._offer_rust is not None:
+            self._offer_rust()
 
     def refresh_home_news(self) -> None:
         page = getattr(self._view, "home_page", None)

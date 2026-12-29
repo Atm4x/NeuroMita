@@ -83,6 +83,10 @@ class GuiCompositionRoot:
             startup_error=self.presentation.app.startup_error,
         )
 
+        from PyQt6.QtCore import QTimer
+
+        QTimer.singleShot(0, self.page_coordinator.offer_rust_on_startup)
+
     def backend_failed(self, error: BaseException | str) -> None:
         if self._closed:
             return

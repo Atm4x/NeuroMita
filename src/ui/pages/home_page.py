@@ -205,6 +205,8 @@ class HomePage(LauncherHomeBackground):
         backend_card, self._backend_status_value, self._py_update_check, self._py_new_badge = self._build_status_card(
             "fa6b.python", _("Python-бэкенд", "Python backend"), "#ffd86b", "python"
         )
+        self._backend_card = backend_card
+        self._rust_button = None
         status_row.addWidget(backend_card)
         unity_card, self._unity_status_value, self._unity_update_check, self._unity_new_badge = self._build_status_card(
             "mdi.unity", "Unity", "#f0f0f0", "unity"
@@ -292,6 +294,25 @@ class HomePage(LauncherHomeBackground):
         layout.addWidget(update_check, 0, Qt.AlignmentFlag.AlignTop)
         return card, value, update_check, badge
 
+    def set_rust_button(self, button: QPushButton) -> None:
+        self._rust_button = button
+        button.setObjectName("LauncherHomeRustButton")
+        button.setIcon(qta.icon("fa6b.rust", color="#ffffff"))
+        button.setIconSize(QSize(21, 21))
+        tr_set(button, "На Rust →", "Try Rust →")
+        tr_set(button, "Перейти на версию NeuroMita на Rust", "Switch to NeuroMita in Rust", "setToolTip")
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._backend_card.layout().addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._refresh_rust_button(self._state)
+
+    def _refresh_rust_button(self, state: HomeState) -> None:
+        if self._rust_button is not None:
+            self._rust_button.setVisible(not state.pending_restart_version)
+            self._rust_button.setEnabled(
+                state.operation is None and not state.progress_visible
+                and state.unity_process_state not in {"starting", "running", "stopping"}
+            )
+
     def _build_news_panel(self) -> QFrame:
         panel = QFrame()
         panel.setObjectName("LauncherHomeNewsPanel")
@@ -329,6 +350,7 @@ class HomePage(LauncherHomeBackground):
 
     def render(self, state: HomeState) -> None:
         self._state = state
+        self._refresh_rust_button(state)
         if self._backend_status_value is not None:
             self._backend_status_value.setText(state.backend_status)
         if self._unity_status_value is not None:

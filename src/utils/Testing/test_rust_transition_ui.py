@@ -8,16 +8,23 @@ from unittest.mock import Mock
 import pytest
 
 
+@pytest.fixture(scope="module")
+def qt_app():
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+        yield QApplication.instance() or QApplication([])
+
+
 @pytest.fixture
-def panel(tmp_path, monkeypatch):
+def panel(tmp_path, monkeypatch, qt_app):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("NEUROMITA_BASE_DIR", str(tmp_path))
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    from PyQt6.QtWidgets import QApplication, QMessageBox, QWidget, QVBoxLayout
+    from PyQt6.QtWidgets import QMessageBox, QWidget, QVBoxLayout
     from controllers.gui import rust_transition_ui as ui
     from controllers.gui.qt_dispatch import install_qt_dispatcher
 
-    app = QApplication.instance() or QApplication([])
+    app = qt_app
     install_qt_dispatcher()
     window = QWidget()
     layout = QVBoxLayout(window)
@@ -29,7 +36,10 @@ def panel(tmp_path, monkeypatch):
     monkeypatch.setattr(QMessageBox, "question", ask)
     enabled, progress = Mock(), Mock()
     def create(contour="test", pending=False):
-        button = ui.create_transition_button(contour, lambda: pending, enabled, progress, Mock())
+        settings = {"TESTER_CODE": "fixture", "RUST_TRANSITION_OFFER_SEEN": True}
+        button = ui.create_transition_button(
+            contour, lambda: pending, enabled, progress, Mock(), settings=settings,
+        )
         if button is not None:
             layout.addWidget(button)
         return button
@@ -121,3 +131,113 @@ def test_install_and_deferred_launch(panel, monkeypatch):
         "--wait-pid", str(os.getpid()),
     ]
     assert spawn.call_args.kwargs["cwd"] == str(panel.tmp_path)
+
+
+@pytest.fixture
+def home(panel):
+    from controllers.gui.main_window_coordinator import MainWindowCoordinator
+    from styles.compose import get_main_window_stylesheet
+    from ui.pages.home_page import HomePage
+    from ui.pages.home_presentation import HomeState
+
+    values = {"UPDATE_CONTOUR": "test"}
+    prefs = SimpleNamespace(get=values.get, set=values.__setitem__, save=Mock())
+    state = HomeState(backend_status="Установлен v2026.12.29", unity_status="Не установлен")
+    model = Mock(state=state)
+    presentation = SimpleNamespace(
+        settings=prefs, app=SimpleNamespace(pending_restart_version=""),
+        view_models=SimpleNamespace(home=lambda view: model),
+    )
+    panel.window._page_actions = Mock()
+    panel.window.setStyleSheet(get_main_window_stylesheet())
+    coordinator = MainWindowCoordinator(panel.window, presentation)
+    page = coordinator._create_page("home", HomePage)
+    panel.layout.addWidget(page)
+    panel.window.resize(1290, 800)
+    panel.window.show()
+    panel.app.processEvents()
+    return SimpleNamespace(
+        values=values, presentation=presentation, page=page, state=state,
+        button=page._rust_button, offer=coordinator.offer_rust_on_startup,
+    )
+
+
+def test_decline_once_and_keep_manual_entry(panel, home):
+    button = home.button
+    assert button.isVisible() and "Rust" in button.text()
+    assert not button.icon().pixmap(button.iconSize()).isNull()
+    label = home.page._backend_status_value
+    assert label.width() >= label.fontMetrics().horizontalAdvance(label.text())
+    assert button.geometry().right() < home.page._backend_card.width()
+    assert button.width() >= button.sizeHint().width()
+    panel.ask.return_value = panel.QMessageBox.StandardButton.No
+    home.offer()
+    assert "Rust" in panel.ask.call_args.args[2]
+    assert panel.ask.call_args.args[-1] == panel.QMessageBox.StandardButton.No
+    home.offer()
+    panel.ask.assert_called_once()
+    button.click()
+    assert panel.ask.call_count == 2
+    panel.api.install.assert_not_called()
+
+
+def test_no_offer_while_busy_or_after_dismissal(panel, home):
+    from dataclasses import replace
+
+    home.page.render(replace(home.state, operation="update"))
+    assert not home.button.isEnabled()
+    home.offer()
+    home.page.render(replace(home.state, pending_restart_version="next"))
+    assert not home.button.isVisible()
+    home.offer()
+    home.page.render(home.state)
+    home.presentation.app.pending_restart_version = "next"
+    home.offer()
+    home.presentation.app.pending_restart_version = ""
+    assert "RUST_TRANSITION_OFFER_SEEN" not in home.values
+    home.values["RUST_TRANSITION_OFFER_SEEN"] = True
+    home.offer()
+    panel.ask.assert_not_called()
+
+
+def test_cancel_missing_code(panel, home, monkeypatch):
+    monkeypatch.setattr(panel.ui.QInputDialog, "getText", Mock(return_value=("", False)))
+    home.offer()
+    panel.api.install.assert_not_called()
+    assert "TESTER_CODE" not in home.values
+    assert home.button.isEnabled()
+
+
+def test_accept_home_offer_and_handoff(panel, home, monkeypatch):
+    monkeypatch.setattr(panel.ui.QInputDialog, "getText", Mock(return_value=("fixture", True)))
+    home.offer()
+    wait_until(panel, lambda: hasattr(panel.window, "pending_rust_transition"))
+    panel.ask.assert_called_once()
+    panel.api.install.assert_called_once()
+    assert home.values["TESTER_CODE"] == "fixture"
+    assert panel.window.pending_rust_transition.operation_id == "a" * 32
+    assert not panel.window.isVisible()
+
+
+def test_home_progress_and_retry_on_failure(panel, home):
+    home.values["TESTER_CODE"] = "fixture"
+    release = threading.Event()
+
+    def install(root, progress):
+        progress("Rust 42%")
+        release.wait(5)
+        raise OSError("download")
+
+    panel.api.install.side_effect = install
+    home.button.click()
+    dialog = panel.window.findChild(panel.ui._TransitionProgress)
+    try:
+        wait_until(panel, lambda: dialog.bar.value() == 42)
+        assert dialog.isVisible() and dialog.isModal()
+        dialog.reject()
+        assert dialog.isVisible()
+    finally:
+        release.set()
+    wait_until(panel, lambda: panel.ui.show_error.called)
+    assert panel.window.isVisible() and home.button.isEnabled()
+    assert not hasattr(panel.window, "pending_rust_transition")

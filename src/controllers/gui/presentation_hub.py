@@ -374,6 +374,7 @@ class _SettingsSectionsController:
             parent,
             pending_restart_version=lambda: self._presentation.app.pending_restart_version,
             set_pending_restart_version=self._presentation.app.set_pending_restart_version,
+            transition_settings=self._presentation.settings,
         )
 
 

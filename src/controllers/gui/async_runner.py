@@ -91,6 +91,12 @@ def dispatch_to_gui(target: Any, fn: Callable[[], None]) -> bool:
     return False
 
 
+def operation_running(target: Any, name: str) -> bool:
+    with _state_lock:
+        state = _operations.get((id(target), name))
+        return state is not None and state.active_count > 0
+
+
 def run_async(
     target: Any,
     worker: Callable[[], Any],

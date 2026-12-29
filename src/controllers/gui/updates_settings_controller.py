@@ -40,6 +40,7 @@ def setup_updates_settings_controls(
     self,
     parent,
     *,
+    transition_settings,
     pending_restart_version: Callable[[], str],
     set_pending_restart_version: Callable[[str | None], None],
 ):
@@ -773,6 +774,7 @@ def setup_updates_settings_controls(
     btn_rust = create_transition_button(
         target.contour, _has_pending_python_restart, _set_buttons_enabled,
         lambda text: transition_progress(text, _update_progress), clear_transition_progress,
+        settings=transition_settings,
     )
     if btn_rust is not None:
         btn_rust.setStyleSheet(btn_install.styleSheet())

@@ -240,6 +240,24 @@ QLabel#LauncherHomeNewsBadge {
     letter-spacing: 0px;
 }
 
+QPushButton#LauncherHomeRustButton {
+    background-color: {accent};
+    border: 1px solid rgba(255,255,255,0.22);
+    border-radius: 9px;
+    color: #ffffff;
+    padding: 7px 9px;
+    font-size: 10pt;
+    font-weight: 700;
+}
+QPushButton#LauncherHomeRustButton:hover,
+QPushButton#LauncherHomeRustButton:focus {
+    border-color: #ffffff;
+}
+QPushButton#LauncherHomeRustButton:disabled {
+    background-color: rgba({accent_rgb}, 0.35);
+    color: #bca9bb;
+}
+
 QLabel#LauncherHomeNewBadge {
     background-color: rgba(255, 207, 125, 0.16);
     border: 1px solid rgba(255, 207, 125, 0.55);

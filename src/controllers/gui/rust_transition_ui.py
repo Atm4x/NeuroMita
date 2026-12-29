@@ -8,9 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QMessageBox, QPushButton
+from PyQt6.QtWidgets import (
+    QApplication, QDialog, QInputDialog, QLabel, QLineEdit, QMessageBox,
+    QProgressBar, QPushButton, QVBoxLayout,
+)
 
-from controllers.gui.async_runner import run_async
+from controllers.gui.async_runner import operation_running, run_async
+from controllers.gui.qt_dispatch import dispatch_to_qt
 from localization.live import tr_set
 from main_logger import logger
 from utils import getTranslationVariant as _
@@ -66,7 +70,24 @@ def transition_progress(text, update):
     update(None, text)
 
 
-def create_transition_button(contour, pending_restart, set_enabled, progress, hide_progress):
+def _ensure_tester_code(parent, settings):
+    if str(settings.get("TESTER_CODE", "") or "").strip():
+        return True
+    code, accepted = QInputDialog.getText(
+        parent, _("Код тестера", "Tester code"),
+        _("Введите код тестера для распаковки Unity.", "Enter your tester code to extract Unity."),
+        QLineEdit.EchoMode.Password,
+    )
+    if not accepted or not code.strip():
+        return False
+    settings.set("TESTER_CODE", code.strip())
+    settings.save()
+    return True
+
+
+def create_transition_button(
+    contour, pending_restart, set_enabled, progress, hide_progress, *, settings, compact=False,
+):
     base = os.environ.get("NEUROMITA_BASE_DIR")
     if contour != "test" or not base:
         return None
@@ -81,7 +102,9 @@ def create_transition_button(contour, pending_restart, set_enabled, progress, hi
         logger.exception("Rust transition availability check failed")
         return None
 
-    button = tr_set(QPushButton(), "Попробовать Rust", "Try Rust")
+    button = QPushButton()
+    if not compact:
+        tr_set(button, "Попробовать Rust", "Try Rust")
 
     def failed(error):
         hide_progress()
@@ -109,16 +132,27 @@ def create_transition_button(contour, pending_restart, set_enabled, progress, hi
                 "Restart Python first to finish updating.",
             ))
             return
+        window = button.window()
+        if any(operation_running(window, name) for name in ("settings-update-install", "rust-transition")):
+            QMessageBox.warning(button, title, _(
+                "Дождитесь завершения установки.", "Wait for the current installation to finish.",
+            ))
+            return
+        if not settings.get("RUST_TRANSITION_OFFER_SEEN", False):
+            settings.set("RUST_TRANSITION_OFFER_SEEN", True)
+            settings.save()
         answer = QMessageBox.question(
             button, title,
             _(
-                "Скачать экспериментальную версию Rust? После установки Python закроется, и Launcher запустит переход. Перенос истории может быть неполным. Перед продолжением сохраните игру и закройте Unity.",
-                "Download the experimental Rust version? After installation Python will close and Launcher will start the transition. History transfer may be incomplete. Save your game and close Unity before continuing.",
+                "Вышла версия NeuroMita на Rust. Перейти?\n\nЭто тестовая версия. Сохраните игру и закройте Unity. Лаунчер скачает Rust и Unity, перенесёт настройки и историю, затем закроет Python. Перенос истории может быть неполным.",
+                "NeuroMita is now available in Rust. Switch now?\n\nThis is a test build. Save your game and close Unity. The launcher will download Rust and Unity, import settings and history, then close Python. Some history may not transfer.",
             ),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
+            return
+        if not _ensure_tester_code(button, settings):
             return
         set_enabled(False)
         progress(_("Подготовка Rust…", "Preparing Rust…"))
@@ -133,3 +167,70 @@ def create_transition_button(contour, pending_restart, set_enabled, progress, hi
 
     button.clicked.connect(confirm)
     return button
+
+
+class _TransitionProgress(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle(_("Переход на Rust", "Switch to Rust"))
+        self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+        self.setWindowModality(Qt.WindowModality.WindowModal)
+        self.setMinimumWidth(390)
+        layout = QVBoxLayout(self)
+        self.label = QLabel()
+        self.label.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.label)
+        self.bar = QProgressBar()
+        layout.addWidget(self.bar)
+
+    def reject(self):
+        # The installer has no safe cancellation point.
+        pass
+
+    def report(self, text):
+        dispatch_to_qt(lambda: transition_progress(text, self._render))
+
+    def _render(self, percent, text):
+        self.label.setText(text)
+        self.bar.setRange(0, 0 if percent is None else 100)
+        if percent is not None:
+            self.bar.setValue(percent)
+
+
+def bind_home_transition(page, presentation):
+    from services.update_contour import target_for_contour
+
+    settings = presentation.settings
+    contour = target_for_contour(settings.get("UPDATE_CONTOUR", "release")).contour
+    dialog = None
+
+    def pending():
+        return bool(presentation.app.pending_restart_version)
+
+    def set_enabled(enabled):
+        nonlocal dialog
+        button.setEnabled(enabled)
+        if not enabled:
+            dialog = _TransitionProgress(page.window())
+            dialog.show()
+
+    def clear():
+        dialog.hide()
+        dialog.deleteLater()
+
+    button = create_transition_button(
+        contour, pending, set_enabled, lambda text: dialog.report(text), clear, settings=settings, compact=True,
+    )
+    if button is None:
+        return None
+
+    page.set_rust_button(button)
+
+    def offer():
+        if (not button.isVisible() or not button.isEnabled() or pending()
+                or QApplication.activeModalWidget() is not None
+                or settings.get("RUST_TRANSITION_OFFER_SEEN", False)):
+            return
+        button.click()
+
+    return offer
